@@ -20,7 +20,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/
 import { apply } from "../host.js";
 
 const SERVER_URL = "http://rembric.test";
-const NOT_CONNECTED = "rembric: not connected for this session";
 const GUARD =
   "Tell the user about this in your first reply. Do not create or edit a `.rembric` file yourself: " +
   "where a workspace's memories live is the user's decision. Only do it when the user explicitly asks, " +
@@ -201,7 +200,7 @@ describe("off outside git: inert and reported", () => {
       const text = await statusText(run.registered, run.agent, "no_project");
       expect(text).toContain("Mode: off (no_project)");
       expect(text).toContain("Reason: no_choice");
-      expect(text).toContain("Tools: 0");
+      expect(text).not.toContain("Tools:");
       expect(text).not.toContain("Mode: on");
       expect(text).not.toContain("not resolved for this session");
       expect(run.calls).toHaveLength(0); // not even discovery
@@ -222,7 +221,7 @@ describe("off outside git: inert and reported", () => {
       const text = await statusText(run.registered, run.agent, "invalid_env");
       expect(text).toContain("Mode: off (no_project)");
       expect(text).toContain("Reason: invalid_env");
-      expect(text).toContain("Tools: 0");
+      expect(text).not.toContain("Tools:");
       expect(run.calls).toHaveLength(0);
       expect(sectionText(run.injected)).toContain("REMBRIC_PROJECT_SLUG");
     } finally {
@@ -243,7 +242,7 @@ describe("off outside git: inert and reported", () => {
     }
   });
 
-  it("off session: /recall reports not connected, no request made", async () => {
+  it("off session: /recall prints the outcome's notice, no request made", async () => {
     const dir = tempDir("plain");
     const run = startPlugin({ dir });
     try {
@@ -252,7 +251,8 @@ describe("off outside git: inert and reported", () => {
         .get("recall")
         .handler({ agent: run.agent, rawInput: "anything" });
       expect(res.kind).toBe("error");
-      expect(res.text).toContain(NOT_CONNECTED);
+      // Byte-identical to the injected system-prompt notice (single producer).
+      expect(res.text).toBe(sectionText(run.injected));
       expect(run.calls).toHaveLength(0);
     } finally {
       run.restore();
@@ -269,7 +269,7 @@ describe("off outside git: inert and reported", () => {
       const text = await statusText(run.registered, run.agent, "unbound");
       expect(text).toContain("Mode: off (unbound)");
       expect(text).toContain("Reason: not_bound");
-      expect(text).toContain("Tools: 0");
+      expect(text).not.toContain("Tools:");
       expect(run.calls.every((c) => c.url.endsWith("/api/repositories/resolve"))).toBe(true);
       expect(run.injected.tools).toHaveLength(0);
     } finally {
@@ -291,7 +291,7 @@ describe("off outside git: inert and reported", () => {
       const text = await statusText(run.registered, run.agent, "refused");
       expect(text).toContain("Mode: off (refused)");
       expect(text).toContain("Reason: ambiguous");
-      expect(text).toContain("Tools: 0");
+      expect(text).not.toContain("Tools:");
       expect(run.calls.every((c) => c.url.endsWith("/api/repositories/resolve"))).toBe(true);
     } finally {
       run.restore();
