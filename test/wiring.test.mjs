@@ -81,6 +81,7 @@ const HOST_PROVIDES = [
   "saveToken",
   "checkConnection",
   "serverInfo",
+  "relink",
 ];
 
 function makeDeps(fields) {
@@ -614,13 +615,18 @@ function linkGit(dir, ...args) {
 // every tool registration, every prompt section, every fiber disposal — each
 // tagged with the fiber it happened on. `live` holds the fibers not yet
 // disposed, so "two live fibers" is directly observable.
-function makeLinkAgent(sid, log, live) {
+function makeLinkAgent(sid, log, live, opts = {}) {
   let seq = 0;
   return {
     id: sid,
     session: { id: sid, header: {} },
     ctx: {
       inject(names, cb) {
+        // opts.attach: false simulates a host attach that fails (relink failure
+        // scenario): nothing lands in the log, so live stays as the caller left it.
+        if (opts.attach === false) {
+          return { dispose: () => {} };
+        }
         const fiber = { id: ++seq };
         log.push({ type: "inject", fiber: fiber.id, names: [...names] });
         live.set(fiber.id, fiber);
@@ -650,6 +656,16 @@ function makeLinkCtx({ agents, dirs, tokenValue }) {
   const effects = [];
   const registered = new Map();
   const warnings = [];
+  const credWrites = [];
+  const credStore = {
+    entries: new Map(),
+    resolve: async (ref) => credStore.entries.get(ref) ?? tokenValueRef(ref),
+    set: async (ref, value) => {
+      credWrites.push({ ref, value });
+      credStore.entries.set(ref, { value, source: "store" });
+    },
+  };
+  const tokenValueRef = (_ref) => (tokenValue ? { value: tokenValue, source: "store" } : undefined);
   const emit = async (name, ...args) => {
     // oxlint-disable-next-line unicorn/no-useless-spread -- defensive copy: iteration stays safe if a handler mutates the handler list during emit
     for (const fn of [...(handlers.get(name) ?? [])]) await fn(...args);
@@ -672,10 +688,7 @@ function makeLinkCtx({ agents, dirs, tokenValue }) {
     },
     inject: () => ({ dispose: () => {} }),
     logger: { warn: (m) => warnings.push(String(m)) },
-    credentials: {
-      resolve: async () => (tokenValue ? { value: tokenValue, source: "store" } : undefined),
-      set: async () => {},
-    },
+    credentials: credStore,
     agents: { list: () => agents },
     workingDirectory: { get: (session) => dirs.get(String(session?.id ?? "")) },
     commands: {
@@ -685,16 +698,18 @@ function makeLinkCtx({ agents, dirs, tokenValue }) {
       },
     },
   };
-  return { ctx, emit, effects, registered, warnings };
+  return { ctx, emit, effects, registered, warnings, credStore, credWrites };
 }
 
 // Server spy: answers POST /api/repositories/resolve and JSON-RPC on /mcp
 // endpoints; records every request with its pathname. Every response answers
 // both json() and text() — project.js reads json(), mcp-client reads text().
-function makeLinkFetch({ resolvePayload, resolveStatus = 200, tools } = {}) {
+function makeLinkFetch({ resolvePayload, resolveStatus = 200, tools, throwWhen } = {}) {
   const calls = [];
   const toolSet = tools ?? [{ name: "memory.remember" }, { name: "memory.search" }];
   let sessionSeq = 0;
+  let attempt = 0;
+  let resolveCount = 0;
   const reply = (status, payload, extraHeaders = {}) => {
     const headers = new Map(Object.entries(extraHeaders));
     return {
@@ -710,19 +725,26 @@ function makeLinkFetch({ resolvePayload, resolveStatus = 200, tools } = {}) {
     const pathname = new URL(u).pathname;
     const body = opts.body ? JSON.parse(opts.body) : {};
     const lower = new Map(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    if (throwWhen?.({ pathname, body, method: opts.method ?? "POST", attempt: ++attempt })) {
+      throw new Error("forced fetch failure");
+    }
     calls.push({
       url: u,
       pathname,
+      attempt,
       method: body.method ?? null,
       toolName: body.params?.name ?? null,
       toolArgs: body.params?.arguments ?? null,
       sessionId: lower.get("mcp-session-id") ?? null,
     });
     if (pathname === "/api/repositories/resolve") {
-      return reply(
-        resolveStatus,
-        resolvePayload ?? { ok: true, outcome: "unbound", reason: "not_bound" },
-      );
+      // resolvePayload may be a function of the call index so a test can make
+      // the server answer differently across a session's re-resolves.
+      const payload =
+        typeof resolvePayload === "function"
+          ? resolvePayload({ body, index: resolveCount++ })
+          : (resolvePayload ?? { ok: true, outcome: "unbound", reason: "not_bound" });
+      return reply(resolveStatus, payload);
     }
     if (body.method === "initialize") {
       return reply(
@@ -1201,5 +1223,195 @@ describe("[H] legacy state record deleted (source scan)", () => {
     expect(commandsSrc).toMatch(/deps\.forSession/);
     expect(commandsSrc).toMatch(/deps\.call\(/);
     expect(hostSrc).toMatch(/forAgent: \(agent\) => link\.forAgent\(agent\)/);
+  });
+});
+
+// ============================================================================
+// [I] login repairs the session it runs in (ticket #37)
+// ============================================================================
+// Same apply() seam as [F]/[G], driving the real /rembric-login handler:
+// save token → Connection check → relink (and only when the check succeeded
+// and the recorded outcome is not Connected). The credential-store write log,
+// the request spy (with a per-request throw switch) and the ordered agent
+// event log make every ruling observable end to end.
+
+function startLoginAgent(spy, { sid, token = null, withSlug = true }) {
+  const dir = linkTempDir("plain");
+  if (withSlug) writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+  const log = [];
+  const live = new Map();
+  const agent = makeLinkAgent(sid, log, live);
+  const harness = startLinked({ agents: [agent], dirs: new Map([[sid, dir]]), token, spy });
+  return { ...harness, agent, log, live };
+}
+
+const loginWith = (harness, agent, token) =>
+  harness.registered.get("rembric-login").handler({ agent, rawInput: token });
+
+describe("[I] login repairs the session it runs in", () => {
+  it("refused (no_token) session + successful check relinks it into one live fiber", async () => {
+    const spy = makeLinkFetch();
+    const h = startLoginAgent(spy, { sid: "s-i1", token: null });
+    const started = await linkStatus(h.registered, h.agent, "refused");
+    expect(started).toContain("Mode: off (refused)");
+    expect(started).toContain("Reason: no_token");
+    expect(spy.calls).toHaveLength(0);
+    const res = await loginWith(h, h.agent, "tok-new");
+    expect(res.kind).toBe("success");
+    expect(res.text).toContain("token saved — connected to alpha, 2 tools");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-new" }]);
+    const injects = linkInjects(h.log);
+    expect(injects).toHaveLength(2);
+    expect(injects[0].names).toEqual(["systemPrompt"]);
+    expect(injects[1].names).toEqual(["systemPrompt", "tools"]);
+    expect(linkTools(h.log, injects[1].fiber).map((e) => e.name)).toEqual([
+      "memory_remember",
+      "memory_search",
+    ]);
+    expect(h.live.size).toBe(1);
+    // the check probed the bare endpoint; the relink connected to the project
+    // endpoint (its link does one discovery init plus its own client init)
+    expect(spy.calls.some((c) => c.pathname === "/mcp" && c.method === "initialize")).toBe(true);
+    expect(
+      spy.calls.filter((c) => c.pathname === "/mcp/alpha" && c.method === "initialize"),
+    ).toHaveLength(2);
+  });
+
+  it("connected session + successful check never re-registers: exactly one registration stays", async () => {
+    const spy = makeLinkFetch();
+    const h = startLoginAgent(spy, { sid: "s-i2", token: "tok-old" });
+    await linkStatus(h.registered, h.agent, "Mode: on");
+    const alphaBefore = spy.calls.filter((c) => c.pathname === "/mcp/alpha").length;
+    const res = await loginWith(h, h.agent, "tok-new");
+    expect(res.kind).toBe("success");
+    expect(res.text).toContain("token saved — connected to alpha, 2 tools");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-new" }]);
+    expect(linkInjects(h.log)).toHaveLength(1);
+    expect(h.live.size).toBe(1);
+    // no reconnect: only the bare-endpoint check reached the server
+    expect(spy.calls.filter((c) => c.pathname === "/mcp/alpha")).toHaveLength(alphaBefore);
+    expect(spy.calls.some((c) => c.pathname === "/mcp" && c.method === "initialize")).toBe(true);
+  });
+
+  it("off (no_project) session + successful check relinks it and still repeats the project reason", async () => {
+    const spy = makeLinkFetch();
+    const h = startLoginAgent(spy, { sid: "s-i3", token: null, withSlug: false });
+    const started = await linkStatus(h.registered, h.agent, "no_project");
+    expect(started).toContain("Mode: off (no_project)");
+    const res = await loginWith(h, h.agent, "tok-new");
+    expect(res.kind).toBe("success");
+    expect(res.text).toContain("token saved — ");
+    expect(res.text).toContain("REMBRIC_PROJECT_SLUG");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-new" }]);
+    // the repair ran (off is not Connected): the old fiber was disposed and a
+    // fresh off fiber re-attached — the re-resolved record still says no_project
+    expect(h.log.some((e) => e.type === "dispose")).toBe(true);
+    expect(linkInjects(h.log)).toHaveLength(2);
+    expect(linkInjects(h.log)[1].names).toEqual(["systemPrompt"]);
+    expect(h.live.size).toBe(1);
+    expect(spy.calls.filter((c) => c.pathname === "/mcp/alpha")).toHaveLength(0);
+  });
+
+  it("off (unbound) session + successful check relinks it; the now-bound repo comes back Connected", async () => {
+    const dir = linkGitDir();
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-i7", log, live);
+    // first resolve answers unbound, the relink's re-resolve answers bound
+    const spy = makeLinkFetch({
+      resolvePayload: ({ index }) =>
+        index === 0
+          ? { ok: true, outcome: "unbound", reason: "not_bound" }
+          : { ok: true, outcome: "bound", slug: "alpha" },
+    });
+    const h = {
+      ...startLinked({ agents: [agent], dirs: new Map([["s-i7", dir]]), token: "tok-old", spy }),
+      agent,
+      log,
+      live,
+    };
+    const started = await linkStatus(h.registered, agent, "unbound");
+    expect(started).toContain("Mode: off (unbound)");
+    expect(spy.calls.filter((c) => c.pathname === "/api/repositories/resolve")).toHaveLength(1);
+    const res = await loginWith(h, agent, "tok-bind");
+    expect(res.kind).toBe("success");
+    expect(res.text).toContain("token saved — connected to alpha, 2 tools");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-bind" }]);
+    // the relink re-resolved through the server and got the binding this time
+    expect(spy.calls.filter((c) => c.pathname === "/api/repositories/resolve")).toHaveLength(2);
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(2);
+    expect(injects[0].names).toEqual(["systemPrompt"]);
+    expect(injects[1].names).toEqual(["systemPrompt", "tools"]);
+    expect(live.size).toBe(1);
+    // check probed bare /mcp; the relink connected to /mcp/alpha (fresh token
+    // misses the discovery cache, so discovery + own client each init once)
+    expect(spy.calls.some((c) => c.pathname === "/mcp" && c.method === "initialize")).toBe(true);
+    expect(
+      spy.calls.filter((c) => c.pathname === "/mcp/alpha" && c.method === "initialize"),
+    ).toHaveLength(2);
+  });
+
+  it("failed check saves the token, reports the failure, and touches nothing", async () => {
+    const spy = makeLinkFetch({ throwWhen: ({ pathname }) => pathname === "/mcp" });
+    const h = startLoginAgent(spy, { sid: "s-i4", token: "tok" });
+    await linkStatus(h.registered, h.agent, "Mode: on");
+    const res = await loginWith(h, h.agent, "tok-bad");
+    expect(res.kind).toBe("error");
+    expect(res.text).toContain("token saved, but the connection check failed");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-bad" }]);
+    expect(linkInjects(h.log)).toHaveLength(1);
+    expect(h.live.size).toBe(1);
+    const status = await linkStatus(h.registered, h.agent, "Mode: on");
+    expect(status).toContain("Tools: 2");
+  });
+
+  it("failed relink restores the prior record: its notice still serves, nothing re-attached", async () => {
+    // A connected session is never relinked (ADR-0004), so the failing
+    // re-link must be driven from a refused record: startup had no token,
+    // the check on the bare endpoint succeeds, but connecting to the
+    // project endpoint fails — the link restores the prior refused record.
+    const spy = makeLinkFetch({ throwWhen: ({ pathname }) => pathname === "/mcp/alpha" });
+    const h = startLoginAgent(spy, { sid: "s-i5", token: null });
+    const started = await linkStatus(h.registered, h.agent, "refused");
+    expect(started).toContain("Reason: no_token");
+    const res = await loginWith(h, h.agent, "tok-new");
+    expect(res.kind).toBe("success");
+    expect(res.text).toContain("token saved — ");
+    expect(res.text).toContain("Nothing was connected");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-new" }]);
+    // the restored refused record still answers status and the memory commands
+    const status = await linkStatus(h.registered, h.agent, "refused");
+    expect(status).toContain("Mode: off (refused)");
+    expect(status).toContain("Reason: no_token");
+    const recall = await h.registered.get("recall").handler({ agent: h.agent, rawInput: "widget" });
+    expect(recall.kind).toBe("error");
+    expect(recall.text).toContain("/rembric-login");
+    // the failed relink detached the old fiber and attached nothing new
+    expect(h.log.some((e) => e.type === "dispose")).toBe(true);
+    expect(linkInjects(h.log)).toHaveLength(1);
+    expect(h.live.size).toBe(0);
+  });
+
+  it("session identity survives the repair: same Session id after relink", async () => {
+    const spy = makeLinkFetch();
+    const h = startLoginAgent(spy, { sid: "s-i6", token: null });
+    await linkStatus(h.registered, h.agent, "refused");
+    await loginWith(h, h.agent, "tok-new");
+    await h.emit("agent/inbox/inserted", {
+      agent: h.agent,
+      message: {
+        role: "user",
+        source: { kind: "user" },
+        content: [{ type: "text", text: "hi" }],
+      },
+    });
+    const registered = await waitFor(() =>
+      spy.calls.some((c) => c.pathname === "/api/alpha/sessions"),
+    );
+    expect(registered).toBe(true);
+    const res = await h.registered.get("summary").handler({ agent: h.agent });
+    expect(res.kind).toBe("success");
+    expect(spy.calls.some((c) => c.pathname === "/api/alpha/sessions/s-i6/summary")).toBe(true);
   });
 });
