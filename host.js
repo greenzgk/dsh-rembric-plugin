@@ -277,26 +277,6 @@ function ensureDiscovery(serverUrl, token, slug) {
   return pending;
 }
 
-// Resolve a tool name for a direct client.callTool(). Commands are written with
-// the underscored names DSH registers the tools under (how the model sees them),
-// but the MCP server only knows the name it advertised at discovery — dotted for
-// Rembric (`memory.search`). Try the given name, then its dotted form, then its
-// underscored form, so the call works whichever convention the server uses.
-// The candidate set is the CALLING session's own discovered tools (spec #26 T4):
-// one project's tool set must never rename another project's calls.
-function resolveToolName(preferred, state) {
-  const name = String(preferred ?? "");
-  const tools = state?.tools ?? [];
-  if (tools.length === 0) return name;
-  const names = new Set(tools.map((tool) => tool?.name).filter(Boolean));
-  if (names.has(name)) return name;
-  const dotted = name.replace(/_/g, ".");
-  if (names.has(dotted)) return dotted;
-  const underscored = name.replace(/\./g, "_");
-  if (names.has(underscored)) return underscored;
-  return name;
-}
-
 const warned = new Set(); // de-duplicate one-line warnings
 
 function warnOnce(ctx, message) {
@@ -344,8 +324,8 @@ export function apply(ctx, config) {
   // nothing but the fiber.
   const attached = new Map(); // session id -> { agent, fiber }
 
-  // Commands and tool definitions keep using a client-shaped object; every
-  // call routes through the outcome's own call (compat shim, spec #33).
+  // Tool definitions keep using a client-shaped object; every call routes
+  // through the outcome's own call.
   function shimClient(outcome) {
     return {
       callTool: async (name, args, signal) => ({
@@ -469,56 +449,18 @@ export function apply(ctx, config) {
     return outcome;
   }
 
-  // Compat view for commands.js (next ticket retires it): turns a recorded
-  // outcome into the legacy per-agent state object commands already read —
-  // a projection, never a second source of truth.
-  function legacyView(outcome, agent) {
-    if (!outcome) return undefined;
-    const sid = sessionIdOf(agent);
-    if (outcome.kind === "connected") {
-      return {
-        client: shimClient(outcome),
-        slug: outcome.slug,
-        slugSource: outcome.slugSource,
-        mode: "project",
-        reason: null,
-        message: null,
-        tools: outcome.tools,
-        toolCount: outcome.tools.length,
-        core: outcome.core,
-        sid: outcome.sessionId || sid,
-        cwd: outcome.cwd,
-        agent,
-      };
-    }
-    return {
-      client: null,
-      slug: null,
-      slugSource: null,
-      mode: outcome.kind === "off" ? outcome.mode : "refused",
-      reason: outcome.reason ?? null,
-      message: outcome.notice ?? null,
-      tools: [],
-      toolCount: 0,
-      core: null,
-      sid,
-      cwd: "",
-      agent,
-    };
-  }
-
   // The command surface: slash commands, file-linked recall, subagent
   // learnings. Registered once on the plugin context (commands are global);
-  // the wiring reaches per-agent state through these getters rather than
-  // importing host internals, which keeps commands.js free of the module cycle.
+  // the wiring hands commands the Agent link itself — forAgent/forSession for
+  // outcomes, call for tool invocation, name resolution inside the link —
+  // plus the one host-owned lookup an inject needs: the agent handle from the
+  // attached fiber map (spec #33, ADR-0004).
   const wiring = {
-    getStateForAgent: (agent) => legacyView(link.forAgent(agent), agent),
-    getStateBySession: (sessionId) => {
-      const sid = String(sessionId ?? "");
-      return legacyView(link.forSession(sid), attached.get(sid)?.agent);
-    },
+    forAgent: (agent) => link.forAgent(agent),
+    forSession: (sessionId) => link.forSession(String(sessionId ?? "")),
+    call: (agent, name, args, signal) => link.call(agent, name, args, signal),
+    agentForSession: (sessionId) => attached.get(String(sessionId ?? ""))?.agent,
     makeNudgeMessage,
-    resolveToolName,
     warnOnce: (message) => warnOnce(ctx, message),
     resolveToken: () => resolveToken(ctx),
     saveToken: (token) => ctx.credentials.set(CREDENTIAL_REF, token),

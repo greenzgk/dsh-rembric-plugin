@@ -15,9 +15,10 @@
 //      by the deps object host.js builds in apply().
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   afterAll,
@@ -66,12 +67,15 @@ function makeFakeCtx() {
 }
 
 // ---- fake deps with access-recording Proxy ------------------------------------
-// The deps object host.js builds in apply(); this list must match it:
+// The deps object host.js builds in apply(); this list must match it. Ticket #36:
+// commands read the Agent link itself (forAgent/forSession/call) plus the one
+// host-owned lookup the file-recall inject needs (agentForSession).
 const HOST_PROVIDES = [
-  "getStateForAgent",
-  "getStateBySession",
+  "forAgent",
+  "forSession",
+  "call",
+  "agentForSession",
   "makeNudgeMessage",
-  "resolveToolName",
   "warnOnce",
   "resolveToken",
   "saveToken",
@@ -138,14 +142,18 @@ describe("[A] wireFileRecall — spy core (wiring contract)", () => {
         return Promise.resolve(["hint A", "hint B"]);
       },
     };
-    const state = {
-      core: spyCore,
+    const outcome = {
+      kind: "connected",
+      slug: "demo",
+      slugSource: "rembric",
+      tools: [],
+      sessionId: "s1",
       cwd: "/repo",
-      sid: "s1",
-      agent: { inject: (m) => injected.push(m) },
+      core: spyCore,
     };
     deps = makeDeps({
-      getStateBySession: (id) => (id === "s1" ? state : undefined),
+      forSession: (id) => (id === "s1" ? outcome : undefined),
+      agentForSession: () => ({ inject: (m) => injected.push(m) }),
       makeNudgeMessage: (line) => {
         nudges.push(line);
         return { __nudge: line };
@@ -246,8 +254,9 @@ describe("[A] wireFileRecall — spy core (wiring contract)", () => {
     expect(calls.fileRecall.length).toBe(3);
   });
 
-  it("A8: wireFileRecall reads deps.getStateBySession + deps.makeNudgeMessage", () => {
-    expect(deps.accessed.has("getStateBySession")).toBe(true);
+  it("A8: wireFileRecall reads deps.forSession + deps.agentForSession + deps.makeNudgeMessage", () => {
+    expect(deps.accessed.has("forSession")).toBe(true);
+    expect(deps.accessed.has("agentForSession")).toBe(true);
     expect(deps.accessed.has("makeNudgeMessage")).toBe(true);
     fileRecallDepsRead = new Set(deps.accessed);
   });
@@ -295,9 +304,18 @@ describe("[B] wireFileRecall — real core + fake transport + real git repo (rea
 
     injected = [];
     ctx = makeFakeCtx();
-    const state = { core, cwd: repo, sid: "s2", agent: { inject: (m) => injected.push(m) } };
+    const outcome = {
+      kind: "connected",
+      slug: "demo",
+      slugSource: "env",
+      tools: [],
+      sessionId: "s2",
+      cwd: repo,
+      core,
+    };
     const deps = makeDeps({
-      getStateBySession: (id) => (id === "s2" ? state : undefined),
+      forSession: (id) => (id === "s2" ? outcome : undefined),
+      agentForSession: () => ({ inject: (m) => injected.push(m) }),
       makeNudgeMessage: (line) => ({ __nudge: line }),
     });
     wireFileRecall(ctx, deps.proxy);
@@ -388,9 +406,9 @@ describe("[C] wireSubagentLearnings — spy core (wiring contract)", () => {
         return Promise.resolve(true);
       },
     };
-    const state = { core: spyCore, sid: "p1" };
+    const outcome = { kind: "connected", sessionId: "p1", core: spyCore };
     deps = makeDeps({
-      getStateBySession: (id) => (id === "p1" ? state : undefined),
+      forSession: (id) => (id === "p1" ? outcome : undefined),
     });
     wireSubagentLearnings(ctx, deps.proxy);
   });
@@ -446,10 +464,10 @@ describe("[C] wireSubagentLearnings — spy core (wiring contract)", () => {
     expect(calls.postSubagentReport.length).toBe(2);
   });
 
-  it("wireSubagentLearnings reads only deps.getStateBySession", () => {
+  it("wireSubagentLearnings reads only deps.forSession", () => {
     learningsDepsRead = new Set(deps.accessed);
-    expect(learningsDepsRead.has("getStateBySession")).toBe(true);
-    expect(learningsDepsRead.has("getStateForAgent")).toBe(false);
+    expect(learningsDepsRead.has("forSession")).toBe(true);
+    expect(learningsDepsRead.has("forAgent")).toBe(false);
   });
 });
 
@@ -474,9 +492,9 @@ describe("[D] wireSubagentLearnings — real core (KEY_LEARNINGS_PHRASE gating)"
       post,
     });
     await core.ensureSession("p2");
-    const state = { core, sid: "p2" };
+    const outcome = { kind: "connected", sessionId: "p2", core };
     ctx = makeFakeCtx();
-    const deps = makeDeps({ getStateBySession: (id) => (id === "p2" ? state : undefined) });
+    const deps = makeDeps({ forSession: (id) => (id === "p2" ? outcome : undefined) });
     wireSubagentLearnings(ctx, deps.proxy);
   });
 
@@ -673,8 +691,9 @@ function makeLinkCtx({ agents, dirs, tokenValue }) {
 // Server spy: answers POST /api/repositories/resolve and JSON-RPC on /mcp
 // endpoints; records every request with its pathname. Every response answers
 // both json() and text() — project.js reads json(), mcp-client reads text().
-function makeLinkFetch({ resolvePayload, resolveStatus = 200 } = {}) {
+function makeLinkFetch({ resolvePayload, resolveStatus = 200, tools } = {}) {
   const calls = [];
+  const toolSet = tools ?? [{ name: "memory.remember" }, { name: "memory.search" }];
   let sessionSeq = 0;
   const reply = (status, payload, extraHeaders = {}) => {
     const headers = new Map(Object.entries(extraHeaders));
@@ -695,6 +714,8 @@ function makeLinkFetch({ resolvePayload, resolveStatus = 200 } = {}) {
       url: u,
       pathname,
       method: body.method ?? null,
+      toolName: body.params?.name ?? null,
+      toolArgs: body.params?.arguments ?? null,
       sessionId: lower.get("mcp-session-id") ?? null,
     });
     if (pathname === "/api/repositories/resolve") {
@@ -722,7 +743,7 @@ function makeLinkFetch({ resolvePayload, resolveStatus = 200 } = {}) {
       return reply(200, {
         jsonrpc: "2.0",
         id: body.id ?? null,
-        result: { tools: [{ name: "memory.remember" }, { name: "memory.search" }] },
+        result: { tools: toolSet },
       });
     }
     if (body.method === "tools/call") {
@@ -839,7 +860,7 @@ describe("[F] apply() builds every connection through the Agent link", () => {
     const text = await linkStatus(registered, agent, "no_project");
     expect(text).toContain("Mode: off (no_project)");
     expect(text).toContain("Reason: no_choice");
-    expect(text).toContain("Tools: 0");
+    expect(text).not.toContain("Tools:");
     expect(spy.calls).toHaveLength(0);
     const injects = linkInjects(log);
     expect(injects).toHaveLength(1);
@@ -864,7 +885,7 @@ describe("[F] apply() builds every connection through the Agent link", () => {
     const text = await linkStatus(registered, agent, "unbound");
     expect(text).toContain("Mode: off (unbound)");
     expect(text).toContain("Reason: not_bound");
-    expect(text).toContain("Tools: 0");
+    expect(text).not.toContain("Tools:");
     const injects = linkInjects(log);
     expect(injects).toHaveLength(1);
     expect(injects[0].names).toEqual(["systemPrompt"]);
@@ -891,7 +912,7 @@ describe("[F] apply() builds every connection through the Agent link", () => {
     const text = await linkStatus(registered, agent, "refused");
     expect(text).toContain("Mode: off (refused)");
     expect(text).toContain("Reason: no_token");
-    expect(text).toContain("Tools: 0");
+    expect(text).not.toContain("Tools:");
     expect(text).not.toContain("Project: not resolved");
     const injects = linkInjects(log);
     expect(injects).toHaveLength(1);
@@ -1013,5 +1034,172 @@ describe("[F] apply() builds every connection through the Agent link", () => {
     expect((await statusHandler({ agent: agentOff })).text).toContain(
       "Project: not resolved for this session",
     );
+  });
+});
+
+// ============================================================================
+// [G] commands read the outcome (ticket #36)
+// ============================================================================
+// Same apply() seam as [F], but driving the registered command handlers: every
+// command asks the Agent link for the session's outcome, connected sessions
+// invoke tools through the link (name resolution happens inside it), and
+// off/refused sessions answer with exactly the notice the prompt section shows.
+
+function startCommandAgent(spy, { sid, withSlug = true, token = "tok" }) {
+  const dir = linkTempDir("plain");
+  if (withSlug) writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+  const log = [];
+  const live = new Map();
+  const agent = makeLinkAgent(sid, log, live);
+  const harness = startLinked({ agents: [agent], dirs: new Map([[sid, dir]]), token, spy });
+  return { ...harness, agent, log, live };
+}
+
+async function readyConnected(spy, sid = "s-g1") {
+  const h = startCommandAgent(spy, { sid });
+  const text = await linkStatus(h.registered, h.agent, "Mode: on");
+  if (!text.includes("Mode: on")) throw new Error(`agent never reached connected: ${text}`);
+  return h;
+}
+
+const COMMAND_CASES = [
+  ["recall", { rawInput: "anything" }],
+  ["context", {}],
+  ["remember", { rawInput: "note to save" }],
+  ["summary", {}],
+];
+
+describe("[G] commands read the outcome", () => {
+  it("/recall routes through the link: memory_search resolves to memory.search", async () => {
+    const spy = makeLinkFetch();
+    const h = await readyConnected(spy);
+    const res = await h.registered.get("recall").handler({ agent: h.agent, rawInput: "widget" });
+    expect(res.kind).toBe("success");
+    expect(res.text).toBe("rembric: recall result");
+    const call = spy.calls.find((c) => c.method === "tools/call");
+    expect(call).toBeTruthy();
+    expect(call.pathname).toBe("/mcp/alpha");
+    expect(call.toolName).toBe("memory.search");
+    expect(call.toolArgs).toEqual({ query: "widget", limit: 8 });
+  });
+
+  it("/context routes through the link and formats the reply", async () => {
+    const spy = makeLinkFetch();
+    const h = await readyConnected(spy);
+    const res = await h.registered.get("context").handler({ agent: h.agent });
+    expect(res.kind).toBe("success");
+    expect(res.text).toBe("rembric: recall result");
+    const call = spy.calls.find((c) => c.method === "tools/call");
+    expect(call.toolName).toBe("memory_context");
+  });
+
+  it("/remember routes through the link: memory_save resolves to memory.save", async () => {
+    const spy = makeLinkFetch({
+      tools: [{ name: "memory.remember" }, { name: "memory.search" }, { name: "memory.save" }],
+    });
+    const h = await readyConnected(spy);
+    const res = await h.registered
+      .get("remember")
+      .handler({ agent: h.agent, rawInput: "keep this rule" });
+    expect(res.kind).toBe("success");
+    expect(res.text).toBe("saved: keep this rule");
+    const call = spy.calls.find((c) => c.method === "tools/call" && c.toolName === "memory.save");
+    expect(call).toBeTruthy();
+    expect(call.toolArgs.title).toBe("keep this rule");
+    expect(call.toolArgs.type).toBe("reference");
+    expect(call.toolArgs.tags).toEqual(["remember-command"]);
+  });
+
+  it("/summary before any human prompt reports the session as not registered", async () => {
+    const spy = makeLinkFetch();
+    const h = await readyConnected(spy);
+    const res = await h.registered.get("summary").handler({ agent: h.agent });
+    expect(res.kind).toBe("error");
+    expect(res.text).toContain("session not registered with Rembric yet");
+  });
+
+  it("/summary flushes through the outcome's core once the session is registered", async () => {
+    const spy = makeLinkFetch();
+    const h = await readyConnected(spy);
+    await h.emit("agent/inbox/inserted", {
+      agent: h.agent,
+      message: {
+        role: "user",
+        source: { kind: "user" },
+        content: [{ type: "text", text: "hi" }],
+      },
+    });
+    const registered = await waitFor(() =>
+      spy.calls.some((c) => c.pathname === "/api/alpha/sessions"),
+    );
+    expect(registered).toBe(true);
+    const res = await h.registered.get("summary").handler({ agent: h.agent });
+    expect(res.kind).toBe("success");
+    expect(res.text).toBe("summary flushed");
+    expect(spy.calls.some((c) => c.pathname === "/api/alpha/sessions/s-g1/summary")).toBe(true);
+  });
+
+  it("off session: every command replies with exactly the injected notice, no request sent", async () => {
+    const spy = makeLinkFetch();
+    const h = startCommandAgent(spy, { sid: "s-g4", withSlug: false });
+    const text = await linkStatus(h.registered, h.agent, "no_project");
+    const notice = linkSections(h.log, linkInjects(h.log)[0].fiber)[0].text;
+    expect(text).toContain("Mode: off (no_project)");
+    expect(text).toContain("Reason: no_choice");
+    expect(text).toContain(notice);
+    expect(text).not.toContain("Tools:");
+    for (const [name, extra] of COMMAND_CASES) {
+      const res = await h.registered.get(name).handler({ agent: h.agent, ...extra });
+      expect(res.kind).toBe("error");
+      expect(res.text).toBe(notice);
+    }
+    expect(spy.calls).toHaveLength(0);
+  });
+
+  it("refused session: commands print the no-token notice; status shows reason + remedy", async () => {
+    const spy = makeLinkFetch();
+    const h = startCommandAgent(spy, { sid: "s-g2", token: null });
+    const text = await linkStatus(h.registered, h.agent, "refused");
+    const notice = linkSections(h.log, linkInjects(h.log)[0].fiber)[0].text;
+    expect(text).toContain("Mode: off (refused)");
+    expect(text).toContain("Reason: no_token");
+    expect(text).toContain("/rembric-login"); // remedy carried by the notice
+    expect(text).toContain(notice);
+    expect(text).not.toContain("Tools:");
+    for (const [name, extra] of COMMAND_CASES) {
+      const res = await h.registered.get(name).handler({ agent: h.agent, ...extra });
+      expect(res.kind).toBe("error");
+      expect(res.text).toBe(notice);
+    }
+    expect(spy.calls).toHaveLength(0);
+  });
+});
+
+// ============================================================================
+// [H] the legacy state record is gone (source scan)
+// ============================================================================
+describe("[H] legacy state record deleted (source scan)", () => {
+  const commandsSrc = readFileSync(
+    fileURLToPath(new URL("../commands.js", import.meta.url)),
+    "utf8",
+  );
+  const hostSrc = readFileSync(fileURLToPath(new URL("../host.js", import.meta.url)), "utf8");
+
+  it("no hardcoded not-connected string remains anywhere", () => {
+    expect(commandsSrc).not.toMatch(/not connected/i);
+    expect(hostSrc).not.toMatch(/not connected/i);
+  });
+
+  it("no command or host getter reads the removed compat surface", () => {
+    for (const src of [commandsSrc, hostSrc]) {
+      expect(src).not.toMatch(/getStateForAgent|getStateBySession|legacyView/);
+    }
+  });
+
+  it("commands read outcomes via forAgent/forSession and call through the link", () => {
+    expect(commandsSrc).toMatch(/deps\.forAgent/);
+    expect(commandsSrc).toMatch(/deps\.forSession/);
+    expect(commandsSrc).toMatch(/deps\.call\(/);
+    expect(hostSrc).toMatch(/forAgent: \(agent\) => link\.forAgent\(agent\)/);
   });
 });

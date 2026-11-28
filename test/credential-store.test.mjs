@@ -482,7 +482,7 @@ describe("[G] /rembric-status", () => {
     const deps = {
       resolveToken: async () => token,
       serverInfo: () => server,
-      getStateForAgent: () => state,
+      forAgent: () => state,
       checkConnection: async (opts) => {
         calls.check.push(opts);
         return { ok: true, toolCount: 99 };
@@ -542,7 +542,12 @@ describe("[G] /rembric-status", () => {
 
   it("reports resolved slug with its resolution method, mode, and tool count", async () => {
     const { status } = setupStatus({
-      state: { slug: "proj-a", slugSource: "rembric", mode: "project", toolCount: 5 },
+      state: {
+        kind: "connected",
+        slug: "proj-a",
+        slugSource: "rembric",
+        tools: Array.from({ length: 5 }, (_, i) => ({ name: `memory.t${i}` })),
+      },
     });
     const res = await status.handler({ agent: {} });
     expect(res.text).toContain("Project: proj-a (.rembric file)");
@@ -552,13 +557,23 @@ describe("[G] /rembric-status", () => {
 
   it("labels slug sources: env and fingerprint", async () => {
     const a = setupStatus({
-      state: { slug: "p", slugSource: "env", mode: "project", toolCount: 1 },
+      state: {
+        kind: "connected",
+        slug: "p",
+        slugSource: "env",
+        tools: [{ name: "memory.search" }],
+      },
     });
     expect((await a.status.handler({ agent: {} })).text).toContain(
       "Project: p (REMBRIC_PROJECT_SLUG)",
     );
     const b = setupStatus({
-      state: { slug: "p", slugSource: "fingerprint", mode: "project", toolCount: 1 },
+      state: {
+        kind: "connected",
+        slug: "p",
+        slugSource: "fingerprint",
+        tools: [{ name: "memory.search" }],
+      },
     });
     expect((await b.status.handler({ agent: {} })).text).toContain(
       "Project: p (repository binding)",
@@ -569,7 +584,7 @@ describe("[G] /rembric-status", () => {
     const { status } = setupStatus({ state: null });
     const res = await status.handler({ agent: {} });
     expect(res.text).toContain("Mode: off");
-    expect(res.text).toContain("Tools: 0");
+    expect(res.text).not.toContain("Tools:");
     expect(res.text).toContain("Project: not resolved for this session");
   });
 });
@@ -725,7 +740,7 @@ describe("[H] apply() wires credential commands end-to-end", () => {
       const text = await statusText(registered, agent, "no_project");
       expect(text).toContain("Mode: off (no_project)");
       expect(text).toContain("Reason: no_choice");
-      expect(text).toContain("Tools: 0");
+      expect(text).not.toContain("Tools:");
       // An off session is inert: not even a discovery request leaves the plugin.
       expect(seen).toHaveLength(0);
     } finally {
