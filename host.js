@@ -459,6 +459,9 @@ export function apply(ctx, config) {
     forAgent: (agent) => link.forAgent(agent),
     forSession: (sessionId) => link.forSession(String(sessionId ?? "")),
     call: (agent, name, args, signal) => link.call(agent, name, args, signal),
+    // Ticket #37: /rembric-login is the only caller of relink — the link
+    // itself owns the detach-old/remove/link/attach-back composition.
+    relink: (agent) => link.relink(agent),
     agentForSession: (sessionId) => attached.get(String(sessionId ?? ""))?.agent,
     makeNudgeMessage,
     warnOnce: (message) => warnOnce(ctx, message),

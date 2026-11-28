@@ -325,19 +325,44 @@ async function handleLogin(deps, invocation) {
   const info = deps.serverInfo();
   const check = await deps.checkConnection({ serverUrl: info.url, token });
   if (!check.ok) {
+    // Ruling on failed checks: the token is saved, the failure is reported,
+    // and nothing of the existing connection is touched.
     return err(`token saved, but the connection check failed: ${check.message}`);
   }
-  // Spec #26 T5: the check answers "is the token valid". A null tool count
-  // means the server refused the default project for this token but accepted
-  // the token itself — report the verdict, never a bogus tool count.
-  const verdict =
-    check.toolCount == null
-      ? "token is valid; no access to the default project"
-      : `${check.toolCount} tools available`;
-  return {
-    kind: "success",
-    text: `rembric: token saved — the server accepted it (${verdict}). Never shown again; manage it with /rembric-status.`,
-  };
+  // Repair path (ticket #37): the check just proved this token works, so a
+  // session whose recorded outcome is missing or refused gets its link
+  // rebuilt through the link's own relink (its composition already disposes
+  // the old fiber before attaching the new one).
+  const sid = String(invocation?.agent?.session?.id ?? invocation?.agent?.id ?? "");
+  if (!sid) {
+    // No addressable session (headless invocation): nothing to repair, and
+    // the check verdict alone is what the user gets to see.
+    // Spec #26 T5: the check answers "is the token valid". A null tool count
+    // means the server refused the default project for this token but accepted
+    // the token itself — report the verdict, never a bogus tool count.
+    const verdict =
+      check.toolCount == null
+        ? "token is valid; no access to the default project"
+        : `${check.toolCount} tools available`;
+    return {
+      kind: "success",
+      text: `rembric: token saved — the server accepted it (${verdict}). Never shown again; manage it with /rembric-status.`,
+    };
+  }
+  const prior = deps.forAgent(invocation.agent);
+  let outcome = prior;
+  if (!prior || prior.kind === "refused") {
+    outcome = await deps.relink(invocation.agent);
+  }
+  // The reply names the session's outcome, whatever it is: a Connected line,
+  // or the Off/Refused notice the prompt section also carries. A failed
+  // relink returns the transient refusal whose notice says nothing was
+  // connected — the previously recorded outcome stays in the link either way.
+  const line =
+    outcome.kind === "connected"
+      ? `connected to ${outcome.slug}, ${outcome.tools.length} tools`
+      : outcome.notice;
+  return { kind: "success", text: `rembric: token saved — ${line}` };
 }
 
 // /rembric-status — honest readout from the Agent link's outcome: token source,
