@@ -1,9 +1,8 @@
 // test/verify-route.test.mjs — the settings card's verify route.
 //
-// Host wiring under a fake context. The fake
-// webServer records route registration, the fake connection service stubs the
-// request-rejection check, and a fake fetch stands in for the Rembric server.
-// No real network is touched anywhere in this file.
+// Host wiring under a fake context. The fake webServer records route
+// registration, and a fake fetch stands in for the Rembric server. No real
+// network is touched anywhere in this file.
 
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vite-plus/test";
@@ -12,13 +11,13 @@ import { registerVerifyRoute } from "../verify-route.js";
 
 const VERIFY_PATH = "/plugins/rembric/verify";
 
-// Fake apply-context with the two services the verify route requires. Mirrors
+// Fake apply-context with the web server service the route requires. Mirrors
 // cordis: ctx.inject(deps, callback) runs the callback with a scoped context
 // only once every named service is active, restarts it when one reloads, and
-// stays pending without throwing while one is missing. The scoped context
+// stays pending without throwing while it is missing. The scoped context
 // exposes the services and its effect() records the disposer on the injection
 // fiber, so a restart or deactivation unregisters routes.
-function makeVerifyCtx({ webServer = true, connection = true, rejection, storedToken } = {}) {
+function makeVerifyCtx({ webServer = true, storedToken } = {}) {
   const registeredRoutes = [];
   const warnings = [];
   const credentialWrites = [];
@@ -79,7 +78,7 @@ function makeVerifyCtx({ webServer = true, connection = true, rejection, storedT
       effect: (fn) => recordEffect(fiber, fn),
       fiber,
     };
-    for (const name of ["webServer", "connection"]) {
+    for (const name of ["webServer"]) {
       Object.defineProperty(scoped, name, { get: () => services[name] });
     }
     return scoped;
@@ -105,18 +104,15 @@ function makeVerifyCtx({ webServer = true, connection = true, rejection, storedT
   // Adding a service (or replacing one, as a provider reload would) restarts
   // every fiber that names it.
   function activate(name) {
-    services[name] =
-      name === "webServer"
-        ? {
-            register(route) {
-              registeredRoutes.push(route);
-              return () => {
-                const at = registeredRoutes.indexOf(route);
-                if (at !== -1) registeredRoutes.splice(at, 1);
-              };
-            },
-          }
-        : { requestRejection: () => rejection };
+    services[name] = {
+      register(route) {
+        registeredRoutes.push(route);
+        return () => {
+          const at = registeredRoutes.indexOf(route);
+          if (at !== -1) registeredRoutes.splice(at, 1);
+        };
+      },
+    };
     for (const fiber of fibers) {
       if (!fiber.names.includes(name)) continue;
       stopFiber(fiber);
@@ -132,7 +128,6 @@ function makeVerifyCtx({ webServer = true, connection = true, rejection, storedT
   }
 
   if (webServer) activate("webServer");
-  if (connection) activate("connection");
   return { ctx, registeredRoutes, warnings, credentialWrites, activate, deactivate };
 }
 
@@ -179,6 +174,9 @@ describe("verify route registration", () => {
     const route = verifyRoute(registeredRoutes);
     expect(route).toBeDefined();
     expect(route.kind).toBe("exact");
+    // Admission is the web server's job now: the route asks for it and the
+    // handler never sees an unauthorized request.
+    expect(route.auth).toBe("required");
     expect(typeof route.handler).toBe("function");
   });
 
@@ -188,18 +186,12 @@ describe("verify route registration", () => {
     expect(verifyRoute(registeredRoutes)).toBeUndefined();
   });
 
-  it("registers when both services become active after apply", () => {
-    const { ctx, registeredRoutes, activate } = makeVerifyCtx({
-      webServer: false,
-      connection: false,
-    });
+  it("registers when the web server becomes active after apply", () => {
+    const { ctx, registeredRoutes, activate } = makeVerifyCtx({ webServer: false });
     apply(ctx, {});
     expect(verifyRoute(registeredRoutes)).toBeUndefined();
 
     activate("webServer");
-    expect(verifyRoute(registeredRoutes)).toBeUndefined();
-
-    activate("connection");
     expect(verifyRoute(registeredRoutes)).toBeDefined();
   });
 
@@ -208,7 +200,7 @@ describe("verify route registration", () => {
     apply(ctx, {});
     expect(verifyRoute(registeredRoutes)).toBeDefined();
 
-    deactivate("connection");
+    deactivate("webServer");
     expect(verifyRoute(registeredRoutes)).toBeUndefined();
   });
 
@@ -218,34 +210,18 @@ describe("verify route registration", () => {
     activate("webServer");
     expect(registeredRoutes.filter((route) => route.path === VERIFY_PATH)).toHaveLength(1);
   });
-
-  it("does not register when the connection service is absent", () => {
-    const { ctx, registeredRoutes } = makeVerifyCtx({ connection: false });
-    expect(() => apply(ctx, {})).not.toThrow();
-    expect(verifyRoute(registeredRoutes)).toBeUndefined();
-  });
 });
 
 describe("verify route authorization", () => {
-  async function rejectedRequest(rejection) {
-    const { ctx, registeredRoutes } = makeVerifyCtx({ rejection });
+  it("leaves admission to the web server instead of gating in the handler", () => {
+    const { ctx, registeredRoutes } = makeVerifyCtx();
     apply(ctx, {});
-    const req = makeReq({ body: JSON.stringify({ serverUrl: "http://memory.test" }) });
-    const res = makeRes();
-    await verifyRoute(registeredRoutes).handler(req, res);
-    return res;
-  }
-
-  it("answers 401 unauthorized when the connection guard rejects", async () => {
-    const res = await rejectedRequest(401);
-    expect(res.statusCode).toBe(401);
-    expect(res.body).toBe("unauthorized");
-  });
-
-  it("answers 403 forbidden when the connection guard rejects", async () => {
-    const res = await rejectedRequest(403);
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toBe("forbidden");
+    const route = verifyRoute(registeredRoutes);
+    // Two parameters: the harness admits the Peer before invoking the handler,
+    // so the handler has nothing to check and never receives the request until
+    // it is authorized.
+    expect(route.handler).toHaveLength(2);
+    expect(route.auth).toBe("required");
   });
 });
 

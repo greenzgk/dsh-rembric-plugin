@@ -8,10 +8,10 @@
 // POST answers before calling edit(): an ordinary config field restarts the
 // plugin, so waiting for the edit would tear down the response mid-flight.
 //
-// Like the verify route, this route is guarded by the same request-rejection
-// check and is not registered when the web server or connection service is
-// absent. Without a config editor the route still answers GET and reports 501
-// for POST, so the card shows an address error instead of hanging.
+// Like the verify route, this route declares "required" web-server
+// authentication and is not registered when the web server is absent. Without
+// a config editor the route still answers GET and reports 501 for POST, so the
+// card shows an address error instead of hanging.
 
 import { readJsonBody, sendJson } from "./verify-route.js";
 
@@ -22,32 +22,27 @@ const CONFIG_PATH = "/plugins/rembric/config";
 const TOKEN_SOURCES = new Set(["store", "env"]);
 
 export function registerConfigRoute(ctx, deps) {
-  // Same injection contract as the verify route: wait for both services and
-  // let cordis restart the registration when either one reloads.
-  ctx.inject(["webServer", "connection"], (webCtx) => {
+  // Same injection contract as the verify route: wait for the web server and
+  // let cordis restart the registration when it reloads.
+  ctx.inject(["webServer"], (webCtx) => {
     // The handler keeps the plugin context because saveConfig reads
     // ctx.fiber.entry — the plugin's config entry, not the injection fiber.
-    const connection = webCtx.connection;
     webCtx.effect(
       () =>
         webCtx.webServer.register({
           kind: "exact",
           path: CONFIG_PATH,
-          handler: (req, res) => handleConfig(ctx, deps, connection, req, res),
+          // The harness enforces admission for a "required" route; the handler
+          // never sees an unauthorized request.
+          auth: "required",
+          handler: (req, res) => handleConfig(ctx, deps, req, res),
         }),
       "rembric: config route",
     );
   });
 }
 
-async function handleConfig(ctx, deps, connection, req, res) {
-  const rejection = connection.requestRejection(req);
-  if (rejection !== undefined) {
-    res.writeHead(rejection);
-    res.end(rejection === 401 ? "unauthorized" : "forbidden");
-    return;
-  }
-
+async function handleConfig(ctx, deps, req, res) {
   if (req.method === "GET") {
     await answerConfig(ctx, deps, res);
     return;

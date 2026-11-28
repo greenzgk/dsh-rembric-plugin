@@ -13,17 +13,11 @@ import { registerConfigRoute } from "../config-route.js";
 
 const CONFIG_PATH = "/plugins/rembric/config";
 
-// Fake apply-context with the services the route requires. Mirrors the
+// Fake apply-context with the web server the route requires. Mirrors the
 // makeVerifyCtx helper: ctx.inject runs its callback with a scoped context
 // once every named service is active and restarts it on a reload; the scoped
 // effect() records the disposer on the injection fiber.
-function makeConfigCtx({
-  webServer = true,
-  connection = true,
-  rejection,
-  storedToken,
-  configEditor,
-} = {}) {
+function makeConfigCtx({ webServer = true, storedToken, configEditor } = {}) {
   const registeredRoutes = [];
   const warnings = [];
   const credentialWrites = [];
@@ -90,7 +84,7 @@ function makeConfigCtx({
       effect: (fn) => recordEffect(fiber, fn),
       fiber,
     };
-    for (const name of ["webServer", "connection"]) {
+    for (const name of ["webServer"]) {
       Object.defineProperty(scoped, name, { get: () => services[name] });
     }
     return scoped;
@@ -116,18 +110,15 @@ function makeConfigCtx({
   // Adding a service (or replacing one, as a provider reload would) restarts
   // every fiber that names it.
   function activate(name) {
-    services[name] =
-      name === "webServer"
-        ? {
-            register(route) {
-              registeredRoutes.push(route);
-              return () => {
-                const at = registeredRoutes.indexOf(route);
-                if (at !== -1) registeredRoutes.splice(at, 1);
-              };
-            },
-          }
-        : { requestRejection: () => rejection };
+    services[name] = {
+      register(route) {
+        registeredRoutes.push(route);
+        return () => {
+          const at = registeredRoutes.indexOf(route);
+          if (at !== -1) registeredRoutes.splice(at, 1);
+        };
+      },
+    };
     for (const fiber of fibers) {
       if (!fiber.names.includes(name)) continue;
       stopFiber(fiber);
@@ -144,7 +135,6 @@ function makeConfigCtx({
 
   if (configEditor !== undefined) services.configEditor = configEditor;
   if (webServer) activate("webServer");
-  if (connection) activate("connection");
   return {
     ctx,
     registeredRoutes,
@@ -214,6 +204,9 @@ describe("config route registration", () => {
     const routes = registeredRoutes.filter((route) => route.path === CONFIG_PATH);
     expect(routes).toHaveLength(1);
     expect(routes[0].kind).toBe("exact");
+    // Admission is the web server's job now: the route asks for it and the
+    // handler never sees an unauthorized request.
+    expect(routes[0].auth).toBe("required");
     expect(typeof routes[0].handler).toBe("function");
   });
 
@@ -222,19 +215,11 @@ describe("config route registration", () => {
     expect(configRoute(registeredRoutes)).toBeUndefined();
   });
 
-  it("does not register when the connection service is absent", () => {
-    const { registeredRoutes } = applyHost({ connection: false });
-    expect(configRoute(registeredRoutes)).toBeUndefined();
-  });
-
-  it("registers when both services become active after apply", () => {
-    const harness = applyHost({ webServer: false, connection: false });
+  it("registers when the web server becomes active after apply", () => {
+    const harness = applyHost({ webServer: false });
     expect(configRoute(harness.registeredRoutes)).toBeUndefined();
 
     harness.activate("webServer");
-    expect(configRoute(harness.registeredRoutes)).toBeUndefined();
-
-    harness.activate("connection");
     expect(configRoute(harness.registeredRoutes)).toBeDefined();
   });
 
@@ -242,7 +227,7 @@ describe("config route registration", () => {
     const harness = applyHost();
     expect(configRoute(harness.registeredRoutes)).toBeDefined();
 
-    harness.deactivate("connection");
+    harness.deactivate("webServer");
     expect(configRoute(harness.registeredRoutes)).toBeUndefined();
   });
 
@@ -307,16 +292,15 @@ describe("GET /plugins/rembric/config", () => {
 });
 
 describe("config route authorization", () => {
-  for (const rejection of [401, 403]) {
-    it("answers " + rejection + " before reading the request", async () => {
-      const harness = applyHost({ rejection });
-      const res = await request(harness.registeredRoutes, {
-        method: "GET",
-      });
-      expect(res.statusCode).toBe(rejection);
-      expect(res.body).toBe(rejection === 401 ? "unauthorized" : "forbidden");
-    });
-  }
+  it("leaves admission to the web server instead of gating in the handler", () => {
+    const harness = applyHost();
+    const route = configRoute(harness.registeredRoutes);
+    // Two parameters: the harness admits the Peer before invoking the handler,
+    // so the handler has nothing to check and never receives the request until
+    // it is authorized.
+    expect(route.handler).toHaveLength(2);
+    expect(route.auth).toBe("required");
+  });
 });
 
 describe("config route methods", () => {

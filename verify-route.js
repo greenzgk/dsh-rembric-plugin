@@ -5,11 +5,11 @@
 // the active token came from; on failure the classified message. The token is
 // never echoed back and never logged.
 //
-// The route is guarded by the same connection request-rejection check the
-// harness applies to its own /api routes, so only host-authorized callers
-// reach the probe. When the web server or the connection service is absent
-// (trimmed / Electron builds) the route simply does not register and the rest
-// of the plugin keeps working.
+// The route declares "required" web-server authentication, so the harness
+// admits only host-authorized callers and hands the handler the admitted Peer;
+// the handler itself does no auth check. When the web server is absent
+// (trimmed builds) the route simply does not register and the rest of the
+// plugin keeps working.
 
 const VERIFY_PATH = "/plugins/rembric/verify";
 
@@ -19,35 +19,28 @@ const MAX_VERIFY_BODY_BYTES = 8 * 1024;
 // deps is { checkConnection, resolveToken, saveToken } injected from
 // host.js so this module never imports the host back (no module cycle).
 export function registerVerifyRoute(ctx, deps) {
-  // ctx.inject waits until both services are active and restarts this callback
-  // when either one reloads. If they never appear (trimmed / Electron builds)
-  // the callback stays pending and nothing registers — no throw at apply time.
-  ctx.inject(["webServer", "connection"], (webCtx) => {
+  // ctx.inject waits until the web server is active and restarts this callback
+  // when it reloads. If it never appears (trimmed builds) the callback stays
+  // pending and nothing registers — no throw at apply time.
+  ctx.inject(["webServer"], (webCtx) => {
     // The handler keeps the plugin context because that is where ctx.logger
     // lives (the failed-save and unexpected-failure paths log through it).
-    const connection = webCtx.connection;
     webCtx.effect(
       () =>
         webCtx.webServer.register({
           kind: "exact",
           path: VERIFY_PATH,
-          handler: (req, res) => handleVerify(ctx, deps, connection, req, res),
+          // "required" is the harness default; spelling it out keeps the fence
+          // visible now that the handler no longer gates requests itself.
+          auth: "required",
+          handler: (req, res) => handleVerify(ctx, deps, req, res),
         }),
       "rembric: verify route",
     );
   });
 }
 
-async function handleVerify(ctx, deps, connection, req, res) {
-  // The same fence the harness puts on its own /api routes: untrusted callers
-  // are turned away before the body is read or the network is touched.
-  const rejection = connection.requestRejection(req);
-  if (rejection !== undefined) {
-    res.writeHead(rejection);
-    res.end(rejection === 401 ? "unauthorized" : "forbidden");
-    return;
-  }
-
+async function handleVerify(ctx, deps, req, res) {
   if (req.method !== "POST") {
     sendJson(res, 405, { error: "method not allowed" });
     return;
