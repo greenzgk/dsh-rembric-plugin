@@ -709,6 +709,7 @@ function makeLinkFetch({ resolvePayload, resolveStatus = 200, tools, throwWhen }
   const toolSet = tools ?? [{ name: "memory.remember" }, { name: "memory.search" }];
   let sessionSeq = 0;
   let attempt = 0;
+  let resolveCount = 0;
   const reply = (status, payload, extraHeaders = {}) => {
     const headers = new Map(Object.entries(extraHeaders));
     return {
@@ -737,10 +738,13 @@ function makeLinkFetch({ resolvePayload, resolveStatus = 200, tools, throwWhen }
       sessionId: lower.get("mcp-session-id") ?? null,
     });
     if (pathname === "/api/repositories/resolve") {
-      return reply(
-        resolveStatus,
-        resolvePayload ?? { ok: true, outcome: "unbound", reason: "not_bound" },
-      );
+      // resolvePayload may be a function of the call index so a test can make
+      // the server answer differently across a session's re-resolves.
+      const payload =
+        typeof resolvePayload === "function"
+          ? resolvePayload({ body, index: resolveCount++ })
+          : (resolvePayload ?? { ok: true, outcome: "unbound", reason: "not_bound" });
+      return reply(resolveStatus, payload);
     }
     if (body.method === "initialize") {
       return reply(
@@ -1289,7 +1293,7 @@ describe("[I] login repairs the session it runs in", () => {
     expect(spy.calls.some((c) => c.pathname === "/mcp" && c.method === "initialize")).toBe(true);
   });
 
-  it("off (no_project) session + successful check reports the save and repeats the project reason", async () => {
+  it("off (no_project) session + successful check relinks it and still repeats the project reason", async () => {
     const spy = makeLinkFetch();
     const h = startLoginAgent(spy, { sid: "s-i3", token: null, withSlug: false });
     const started = await linkStatus(h.registered, h.agent, "no_project");
@@ -1299,9 +1303,53 @@ describe("[I] login repairs the session it runs in", () => {
     expect(res.text).toContain("token saved — ");
     expect(res.text).toContain("REMBRIC_PROJECT_SLUG");
     expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-new" }]);
-    expect(linkInjects(h.log)).toHaveLength(1);
+    // the repair ran (off is not Connected): the old fiber was disposed and a
+    // fresh off fiber re-attached — the re-resolved record still says no_project
+    expect(h.log.some((e) => e.type === "dispose")).toBe(true);
+    expect(linkInjects(h.log)).toHaveLength(2);
+    expect(linkInjects(h.log)[1].names).toEqual(["systemPrompt"]);
     expect(h.live.size).toBe(1);
     expect(spy.calls.filter((c) => c.pathname === "/mcp/alpha")).toHaveLength(0);
+  });
+
+  it("off (unbound) session + successful check relinks it; the now-bound repo comes back Connected", async () => {
+    const dir = linkGitDir();
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-i7", log, live);
+    // first resolve answers unbound, the relink's re-resolve answers bound
+    const spy = makeLinkFetch({
+      resolvePayload: ({ index }) =>
+        index === 0
+          ? { ok: true, outcome: "unbound", reason: "not_bound" }
+          : { ok: true, outcome: "bound", slug: "alpha" },
+    });
+    const h = {
+      ...startLinked({ agents: [agent], dirs: new Map([["s-i7", dir]]), token: "tok-old", spy }),
+      agent,
+      log,
+      live,
+    };
+    const started = await linkStatus(h.registered, agent, "unbound");
+    expect(started).toContain("Mode: off (unbound)");
+    expect(spy.calls.filter((c) => c.pathname === "/api/repositories/resolve")).toHaveLength(1);
+    const res = await loginWith(h, agent, "tok-bind");
+    expect(res.kind).toBe("success");
+    expect(res.text).toContain("token saved — connected to alpha, 2 tools");
+    expect(h.credWrites).toEqual([{ ref: "REMBRIC_API_TOKEN", value: "tok-bind" }]);
+    // the relink re-resolved through the server and got the binding this time
+    expect(spy.calls.filter((c) => c.pathname === "/api/repositories/resolve")).toHaveLength(2);
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(2);
+    expect(injects[0].names).toEqual(["systemPrompt"]);
+    expect(injects[1].names).toEqual(["systemPrompt", "tools"]);
+    expect(live.size).toBe(1);
+    // check probed bare /mcp; the relink connected to /mcp/alpha (fresh token
+    // misses the discovery cache, so discovery + own client each init once)
+    expect(spy.calls.some((c) => c.pathname === "/mcp" && c.method === "initialize")).toBe(true);
+    expect(
+      spy.calls.filter((c) => c.pathname === "/mcp/alpha" && c.method === "initialize"),
+    ).toHaveLength(2);
   });
 
   it("failed check saves the token, reports the failure, and touches nothing", async () => {

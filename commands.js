@@ -330,9 +330,10 @@ async function handleLogin(deps, invocation) {
     return err(`token saved, but the connection check failed: ${check.message}`);
   }
   // Repair path (ticket #37): the check just proved this token works, so a
-  // session whose recorded outcome is missing or refused gets its link
+  // session whose recorded outcome is anything but Connected gets its link
   // rebuilt through the link's own relink (its composition already disposes
-  // the old fiber before attaching the new one).
+  // the old fiber before attaching the new one). off includes unbound — a
+  // binding the server can grant once the new token replaces the old input.
   const sid = String(invocation?.agent?.session?.id ?? invocation?.agent?.id ?? "");
   if (!sid) {
     // No addressable session (headless invocation): nothing to repair, and
@@ -351,7 +352,7 @@ async function handleLogin(deps, invocation) {
   }
   const prior = deps.forAgent(invocation.agent);
   let outcome = prior;
-  if (!prior || prior.kind === "refused") {
+  if (!prior || prior.kind !== "connected") {
     outcome = await deps.relink(invocation.agent);
   }
   // The reply names the session's outcome, whatever it is: a Connected line,
