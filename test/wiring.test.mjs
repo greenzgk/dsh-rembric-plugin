@@ -15,11 +15,20 @@
 //      by the deps object host.js builds in apply().
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, it, expect, beforeAll } from "vite-plus/test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 
 import { createSessionCore } from "../session-core.js";
 import { wireFileRecall, wireSubagentLearnings } from "../commands.js";
@@ -538,5 +547,471 @@ describe("[E] deps contract vs the object host.js builds in apply()", () => {
     console.log(`  host.js apply() provides: ${HOST_PROVIDES.join(", ")}`);
     const missing = [...used].filter((k) => !HOST_PROVIDES.includes(k));
     expect(missing).toEqual([]);
+  });
+});
+
+// ============================================================================
+// [F] apply() wiring over the Agent link (ticket #35)
+// ============================================================================
+// The wiring suite at its highest seam: a fake DSH context plus a fake MCP
+// endpoint. Every scenario starts agents through apply() and asserts what the
+// fake DSH side actually sees — exactly one fiber per agent, which tools were
+// registered, which notice reached the system prompt — plus the requests the
+// fake server received. Fresh module per test (vi.resetModules) so the
+// module-level discovery cache and warn-once set start empty.
+
+const LINK_SERVER_URL = "http://rembric.test";
+const LINK_GUARD =
+  "Tell the user about this in your first reply. Do not create or edit a `.rembric` file yourself: " +
+  "where a workspace's memories live is the user's decision. Only do it when the user explicitly asks, " +
+  "and ask them for the project slug first.";
+
+let linkedApply;
+const createdDirs = [];
+let savedFetch;
+let savedSlug;
+
+function linkTempDir(kind) {
+  const dir = mkdtempSync(join(tmpdir(), `rembric-link-${kind}-`));
+  createdDirs.push(dir);
+  return dir;
+}
+
+function linkGitDir() {
+  const dir = linkTempDir("git");
+  linkGit(dir, "init", "-q");
+  linkGit(dir, "commit", "-q", "--allow-empty", "-m", "one");
+  return dir;
+}
+
+function linkGit(dir, ...args) {
+  return execFileSync(
+    "git",
+    ["-c", "user.email=t@example.com", "-c", "user.name=T", "-C", dir, ...args],
+    { encoding: "utf8" },
+  ).trim();
+}
+
+// Agent whose own ctx.inject records an ORDERED event log: every inject fiber,
+// every tool registration, every prompt section, every fiber disposal — each
+// tagged with the fiber it happened on. `live` holds the fibers not yet
+// disposed, so "two live fibers" is directly observable.
+function makeLinkAgent(sid, log, live) {
+  let seq = 0;
+  return {
+    id: sid,
+    session: { id: sid, header: {} },
+    ctx: {
+      inject(names, cb) {
+        const fiber = { id: ++seq };
+        log.push({ type: "inject", fiber: fiber.id, names: [...names] });
+        live.set(fiber.id, fiber);
+        cb({
+          tools: { register: (def) => log.push({ type: "tool", fiber: fiber.id, name: def.name }) },
+          systemPrompt: {
+            section: (s) =>
+              log.push({ type: "section", fiber: fiber.id, name: s.name, text: s.text }),
+          },
+        });
+        return {
+          dispose: () => {
+            log.push({ type: "dispose", fiber: fiber.id });
+            live.delete(fiber.id);
+          },
+        };
+      },
+    },
+  };
+}
+
+// Fake apply-context: async emit awaits every handler so setup finishes before
+// assertions; effects are stored so a test can run plugin-unload; commands are
+// captured; credentials and working directories are served from the harness.
+function makeLinkCtx({ agents, dirs, tokenValue }) {
+  const handlers = new Map();
+  const effects = [];
+  const registered = new Map();
+  const warnings = [];
+  const emit = async (name, ...args) => {
+    // oxlint-disable-next-line unicorn/no-useless-spread -- defensive copy: iteration stays safe if a handler mutates the handler list during emit
+    for (const fn of [...(handlers.get(name) ?? [])]) await fn(...args);
+  };
+  const ctx = {
+    get: () => undefined,
+    on: (name, fn) => {
+      if (!handlers.has(name)) handlers.set(name, []);
+      handlers.get(name).push(fn);
+      return () =>
+        handlers.set(
+          name,
+          (handlers.get(name) ?? []).filter((f) => f !== fn),
+        );
+    },
+    emit,
+    effect: (fn) => {
+      effects.push(fn);
+      return () => {};
+    },
+    inject: () => ({ dispose: () => {} }),
+    logger: { warn: (m) => warnings.push(String(m)) },
+    credentials: {
+      resolve: async () => (tokenValue ? { value: tokenValue, source: "store" } : undefined),
+      set: async () => {},
+    },
+    agents: { list: () => agents },
+    workingDirectory: { get: (session) => dirs.get(String(session?.id ?? "")) },
+    commands: {
+      register: (def) => {
+        registered.set(def.name, def);
+        return () => registered.delete(def.name);
+      },
+    },
+  };
+  return { ctx, emit, effects, registered, warnings };
+}
+
+// Server spy: answers POST /api/repositories/resolve and JSON-RPC on /mcp
+// endpoints; records every request with its pathname. Every response answers
+// both json() and text() — project.js reads json(), mcp-client reads text().
+function makeLinkFetch({ resolvePayload, resolveStatus = 200 } = {}) {
+  const calls = [];
+  let sessionSeq = 0;
+  const reply = (status, payload, extraHeaders = {}) => {
+    const headers = new Map(Object.entries(extraHeaders));
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => headers.get(String(k).toLowerCase()) ?? null },
+      json: async () => payload,
+      text: async () => JSON.stringify(payload),
+    };
+  };
+  const fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const pathname = new URL(u).pathname;
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    const lower = new Map(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    calls.push({
+      url: u,
+      pathname,
+      method: body.method ?? null,
+      sessionId: lower.get("mcp-session-id") ?? null,
+    });
+    if (pathname === "/api/repositories/resolve") {
+      return reply(
+        resolveStatus,
+        resolvePayload ?? { ok: true, outcome: "unbound", reason: "not_bound" },
+      );
+    }
+    if (body.method === "initialize") {
+      return reply(
+        200,
+        {
+          jsonrpc: "2.0",
+          id: body.id ?? null,
+          result: {
+            protocolVersion: "2025-06-18",
+            instructions: "Use memory_remember to store facts.",
+          },
+        },
+        { "mcp-session-id": `srv-${++sessionSeq}` },
+      );
+    }
+    if (body.method === "notifications/initialized") return reply(202, {});
+    if (body.method === "tools/list") {
+      return reply(200, {
+        jsonrpc: "2.0",
+        id: body.id ?? null,
+        result: { tools: [{ name: "memory.remember" }, { name: "memory.search" }] },
+      });
+    }
+    if (body.method === "tools/call") {
+      return reply(200, {
+        jsonrpc: "2.0",
+        id: body.id ?? null,
+        result: { content: [{ type: "text", text: "recall result" }], isError: false },
+      });
+    }
+    return reply(200, { jsonrpc: "2.0", id: body.id ?? null, result: {} });
+  };
+  return { calls, fetch };
+}
+
+function startLinked({ agents, dirs, token = "tok", spy }) {
+  globalThis.fetch = spy.fetch;
+  const harness = makeLinkCtx({ agents, dirs, tokenValue: token });
+  linkedApply(harness.ctx, { serverUrl: LINK_SERVER_URL });
+  return harness;
+}
+
+async function linkStatus(registered, agent, want, ms = 2000) {
+  const t0 = Date.now();
+  let text = "";
+  while (Date.now() - t0 < ms) {
+    const res = await registered.get("rembric-status").handler({ agent });
+    text = res?.text ?? "";
+    if (!want || text.includes(want)) return text;
+    await settle(20);
+  }
+  return text;
+}
+
+const linkInjects = (log) => log.filter((e) => e.type === "inject");
+const linkTools = (log, fiber) => log.filter((e) => e.type === "tool" && e.fiber === fiber);
+const linkSections = (log, fiber) => log.filter((e) => e.type === "section" && e.fiber === fiber);
+
+beforeEach(async () => {
+  vi.resetModules();
+  savedFetch = globalThis.fetch;
+  savedSlug = process.env.REMBRIC_PROJECT_SLUG;
+  delete process.env.REMBRIC_PROJECT_SLUG;
+  ({ apply: linkedApply } = await import("../host.js"));
+});
+
+afterEach(() => {
+  globalThis.fetch = savedFetch;
+  if (savedSlug === undefined) delete process.env.REMBRIC_PROJECT_SLUG;
+  else process.env.REMBRIC_PROJECT_SLUG = savedSlug;
+});
+
+afterAll(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("[F] apply() builds every connection through the Agent link", () => {
+  it("connected start attaches exactly one outcome, once", async () => {
+    const dir = linkTempDir("plain");
+    writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f1", log, live);
+    const spy = makeLinkFetch();
+    const { registered } = startLinked({
+      agents: [agent],
+      dirs: new Map([["s-f1", dir]]),
+      spy,
+    });
+    const text = await linkStatus(registered, agent, "Mode: on");
+    expect(text).toContain("Project: alpha (.rembric file)");
+    expect(text).toContain("Mode: on (project)");
+    expect(text).toContain("Tools: 2");
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(1);
+    expect(injects[0].names).toEqual(["systemPrompt", "tools"]);
+    expect(linkTools(log, injects[0].fiber).map((e) => e.name)).toEqual([
+      "memory_remember",
+      "memory_search",
+    ]);
+    const sections = linkSections(log, injects[0].fiber);
+    expect(sections).toHaveLength(1);
+    expect(sections[0].name).toBe("context:rembric");
+    expect(sections[0].text).toContain("memory_remember");
+    expect(live.size).toBe(1);
+  });
+
+  it("agent/created for an already-linked agent reuses the record — no second fiber", async () => {
+    const dir = linkTempDir("plain");
+    writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f1b", log, live);
+    const spy = makeLinkFetch();
+    const { registered, emit } = startLinked({
+      agents: [agent],
+      dirs: new Map([["s-f1b", dir]]),
+      spy,
+    });
+    await linkStatus(registered, agent, "Mode: on");
+    await emit("agent/created", { agent });
+    expect(linkInjects(log)).toHaveLength(1);
+    expect(live.size).toBe(1);
+    // the second start made no new server request either — the record answered
+    expect(spy.calls.filter((c) => c.method === "initialize")).toHaveLength(2); // discovery + own client
+  });
+
+  it("no_project start attaches one off outcome whose notice names both enable paths", async () => {
+    const dir = linkTempDir("plain");
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f2", log, live);
+    const spy = makeLinkFetch();
+    const { registered } = startLinked({ agents: [agent], dirs: new Map([["s-f2", dir]]), spy });
+    const text = await linkStatus(registered, agent, "no_project");
+    expect(text).toContain("Mode: off (no_project)");
+    expect(text).toContain("Reason: no_choice");
+    expect(text).toContain("Tools: 0");
+    expect(spy.calls).toHaveLength(0);
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(1);
+    expect(injects[0].names).toEqual(["systemPrompt"]);
+    expect(linkTools(log, injects[0].fiber)).toHaveLength(0);
+    const section = linkSections(log, injects[0].fiber)[0];
+    expect(section.name).toBe("context:rembric");
+    expect(section.text).toContain("REMBRIC_PROJECT_SLUG");
+    expect(section.text).toContain(".rembric");
+    expect(section.text.trimEnd().endsWith(LINK_GUARD)).toBe(true);
+  });
+
+  it("unbound start attaches one off outcome whose notice names the binding remedy", async () => {
+    const dir = linkGitDir();
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f3", log, live);
+    const spy = makeLinkFetch({
+      resolvePayload: { ok: true, outcome: "unbound", reason: "not_bound" },
+    });
+    const { registered } = startLinked({ agents: [agent], dirs: new Map([["s-f3", dir]]), spy });
+    const text = await linkStatus(registered, agent, "unbound");
+    expect(text).toContain("Mode: off (unbound)");
+    expect(text).toContain("Reason: not_bound");
+    expect(text).toContain("Tools: 0");
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(1);
+    expect(injects[0].names).toEqual(["systemPrompt"]);
+    const section = linkSections(log, injects[0].fiber)[0];
+    expect(section.text).toContain("bind");
+    expect(section.text).toContain(".rembric");
+    // off means off: no MCP request was made for an unbound repository
+    expect(spy.calls.filter((c) => c.pathname.startsWith("/mcp/"))).toHaveLength(0);
+  });
+
+  it("project without a token records refused/no_token, not an unresolved session", async () => {
+    const dir = linkTempDir("plain");
+    writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f4", log, live);
+    const spy = makeLinkFetch();
+    const { registered } = startLinked({
+      agents: [agent],
+      dirs: new Map([["s-f4", dir]]),
+      token: null,
+      spy,
+    });
+    const text = await linkStatus(registered, agent, "refused");
+    expect(text).toContain("Mode: off (refused)");
+    expect(text).toContain("Reason: no_token");
+    expect(text).toContain("Tools: 0");
+    expect(text).not.toContain("Project: not resolved");
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(1);
+    const section = linkSections(log, injects[0].fiber)[0];
+    expect(section.text).toContain("/rembric-login");
+    // a project with no token must not knock on the server's door
+    expect(spy.calls).toHaveLength(0);
+  });
+
+  it("server refusal (ambiguous binding) records refused and injects its remedy notice", async () => {
+    const dir = linkGitDir();
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f5", log, live);
+    const spy = makeLinkFetch({
+      resolveStatus: 409,
+      resolvePayload: { code: "repository_ambiguous", slugs: ["alpha", "beta"] },
+    });
+    const { registered } = startLinked({ agents: [agent], dirs: new Map([["s-f5", dir]]), spy });
+    const text = await linkStatus(registered, agent, "ambiguous");
+    expect(text).toContain("Mode: off (refused)");
+    expect(text).toContain("Reason: ambiguous");
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(1);
+    const section = linkSections(log, injects[0].fiber)[0];
+    expect(section.text).toContain("alpha, beta");
+    expect(section.text).toContain(".rembric");
+    expect(spy.calls.filter((c) => c.pathname.startsWith("/mcp/"))).toHaveLength(0);
+  });
+
+  it("agent/disposed removes the fiber and the record through the single removal path", async () => {
+    const dir = linkTempDir("plain");
+    writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f6", log, live);
+    const spy = makeLinkFetch();
+    const { registered, emit } = startLinked({
+      agents: [agent],
+      dirs: new Map([["s-f6", dir]]),
+      spy,
+    });
+    await linkStatus(registered, agent, "Mode: on");
+    await emit("agent/disposed", { agent });
+    expect(log.some((e) => e.type === "dispose" && e.fiber === linkInjects(log)[0].fiber)).toBe(
+      true,
+    );
+    expect(live.size).toBe(0);
+    const text = await registered.get("rembric-status").handler({ agent });
+    expect(text.text).toContain("Project: not resolved for this session");
+  });
+
+  it("relink ordering: the old fiber is disposed before the new one attaches", async () => {
+    const dir = linkTempDir("plain");
+    writeFileSync(join(dir, ".rembric"), "PROJECT_SLUG=alpha\n");
+    const log = [];
+    const live = new Map();
+    const agent = makeLinkAgent("s-f7", log, live);
+    const spy = makeLinkFetch();
+    const { registered, emit } = startLinked({
+      agents: [agent],
+      dirs: new Map([["s-f7", dir]]),
+      spy,
+    });
+    await linkStatus(registered, agent, "Mode: on");
+    const firstInject = linkInjects(log)[0];
+    await emit("agent/disposed", { agent });
+    await settle(20);
+    expect(live.size).toBe(0);
+    await emit("agent/created", { agent });
+    const text = await linkStatus(registered, agent, "Mode: on");
+    expect(text).toContain("Tools: 2");
+    const injects = linkInjects(log);
+    expect(injects).toHaveLength(2);
+    const disposeIndex = log.findIndex((e) => e.type === "dispose");
+    const firstIndex = log.indexOf(firstInject);
+    const secondIndex = log.indexOf(injects[1]);
+    expect(disposeIndex).toBeGreaterThan(firstIndex);
+    expect(disposeIndex).toBeLessThan(secondIndex);
+    expect(live.size).toBe(1);
+    expect(linkTools(log, injects[1].fiber).map((e) => e.name)).toEqual([
+      "memory_remember",
+      "memory_search",
+    ]);
+  });
+
+  it("plugin unload disposes every fiber and clears every recorded outcome", async () => {
+    const dirOn = linkTempDir("plain");
+    writeFileSync(join(dirOn, ".rembric"), "PROJECT_SLUG=alpha\n");
+    const dirOff = linkTempDir("plain");
+    const log1 = [];
+    const live1 = new Map();
+    const log2 = [];
+    const live2 = new Map();
+    const agentOn = makeLinkAgent("s-f8a", log1, live1);
+    const agentOff = makeLinkAgent("s-f8b", log2, live2);
+    const spy = makeLinkFetch();
+    const { registered, effects } = startLinked({
+      agents: [agentOn, agentOff],
+      dirs: new Map([
+        ["s-f8a", dirOn],
+        ["s-f8b", dirOff],
+      ]),
+      spy,
+    });
+    await linkStatus(registered, agentOn, "Mode: on");
+    const statusHandler = registered.get("rembric-status").handler;
+    for (const fn of effects) {
+      const dispose = fn();
+      if (typeof dispose === "function") dispose();
+    }
+    expect(log1.some((e) => e.type === "dispose")).toBe(true);
+    expect(log2.some((e) => e.type === "dispose")).toBe(true);
+    expect(live1.size).toBe(0);
+    expect(live2.size).toBe(0);
+    expect((await statusHandler({ agent: agentOn })).text).toContain(
+      "Project: not resolved for this session",
+    );
+    expect((await statusHandler({ agent: agentOff })).text).toContain(
+      "Project: not resolved for this session",
+    );
   });
 });
