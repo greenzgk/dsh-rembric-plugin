@@ -12,10 +12,11 @@
 //      carries the "key learnings" phrase, post it to the PARENT session's
 //      /learnings endpoint.
 //
-// This module owns no session logic. Every Rembric call goes through the agent's
-// existing MCP client or the session-core instance host.js already created, and
-// injected messages are built by the host's makeNudgeMessage (passed in as a
-// dependency), so there is exactly one place that shapes an injected message.
+// This module owns no session logic. Every Rembric call goes through the Agent
+// link the host hands in as deps — forAgent/forSession for the connection
+// outcome, call for tool invocation (tool names resolve inside the link's own
+// discovered tool set) — and injected messages are built by the host's
+// makeNudgeMessage, so there is exactly one place that shapes an injected message.
 //
 // Failure policy: a command answers with an error line; a recall or learnings
 // failure is swallowed. Nothing in this file may break a turn or the session feed.
@@ -30,8 +31,6 @@ const MAX_RECALL_PATHS = 5;
 const TITLE_MAX_CHARS = 60;
 const SNIPPET_MAX_CHARS = 240;
 const CONTEXT_LIST_MAX = 5;
-
-const NOT_CONNECTED = "rembric: not connected for this session";
 
 // Tools whose arguments can name a file worth recalling against.
 const FILE_TOOL_NAMES = new Set(["read", "write", "edit", "glob", "grep", "bash"]);
@@ -144,19 +143,27 @@ function withTimeoutSignal(signal, timeoutMs) {
 // ---- MCP call + formatting ---------------------------------------------------
 
 // `preferredName` is the underscored name DSH registers the tool under; the MCP
-// server owns the real (usually dotted) name, so it is resolved against this
-// session's own discovered tools before the call goes out.
-async function callRembric(deps, state, preferredName, args, signal) {
-  if (!state || !state.client) throw new Error(NOT_CONNECTED);
-  const name = deps.resolveToolName(preferredName, state);
+// server owns the real (usually dotted) name. Resolution is the link's job: a
+// recorded connected outcome calls through `outcome.call`, which resolves the
+// name inside its own discovered tool set; an agent the link never recorded
+// falls back to the module-level `deps.call`, whose "not linked" error is the
+// link's own message — no string is duplicated here.
+async function callRembric(deps, agent, outcome, preferredName, args, signal) {
   const timed = withTimeoutSignal(signal, COMMAND_TIMEOUT_MS);
   try {
-    const { text, isError } = await state.client.callTool(name, args ?? {}, timed.signal);
-    if (isError) throw new Error(text || `${name} returned an error`);
-    return text ?? "";
+    return outcome
+      ? await outcome.call(preferredName, args ?? {}, timed.signal)
+      : await deps.call(agent, preferredName, args ?? {}, timed.signal);
   } finally {
     timed.done();
   }
+}
+
+// An off or refused session has no tool to reach: the command's entire reply is
+// the outcome's notice — byte-identical to the notice in the system prompt
+// because the Agent link is that notice's only producer.
+function noticeReply(outcome) {
+  return { kind: "error", text: outcome.notice };
 }
 
 function formatMemoryLine(item) {
@@ -227,12 +234,13 @@ function formatContextResult(text) {
 async function handleRecall(deps, invocation) {
   const query = String(invocation?.rawInput ?? "").trim();
   if (!query) return err("usage: /recall <query>");
-  const state = deps.getStateForAgent(invocation.agent);
-  if (!state || !state.client) return err(NOT_CONNECTED);
+  const outcome = deps.forAgent(invocation.agent);
+  if (outcome && outcome.kind !== "connected") return noticeReply(outcome);
   try {
     const text = await callRembric(
       deps,
-      state,
+      invocation.agent,
+      outcome,
       "memory_search",
       { query, limit: 8 },
       invocation.signal,
@@ -244,10 +252,17 @@ async function handleRecall(deps, invocation) {
 }
 
 async function handleContext(deps, invocation) {
-  const state = deps.getStateForAgent(invocation.agent);
-  if (!state || !state.client) return err(NOT_CONNECTED);
+  const outcome = deps.forAgent(invocation.agent);
+  if (outcome && outcome.kind !== "connected") return noticeReply(outcome);
   try {
-    const text = await callRembric(deps, state, "memory_context", {}, invocation.signal);
+    const text = await callRembric(
+      deps,
+      invocation.agent,
+      outcome,
+      "memory_context",
+      {},
+      invocation.signal,
+    );
     return { kind: "success", text: formatContextResult(text) };
   } catch (error) {
     return err(`context failed: ${errorText(error)}`);
@@ -257,13 +272,14 @@ async function handleContext(deps, invocation) {
 async function handleRemember(deps, invocation) {
   const content = String(invocation?.rawInput ?? "").trim();
   if (!content) return err("usage: /remember <text to save>");
-  const state = deps.getStateForAgent(invocation.agent);
-  if (!state || !state.client) return err(NOT_CONNECTED);
+  const outcome = deps.forAgent(invocation.agent);
+  if (outcome && outcome.kind !== "connected") return noticeReply(outcome);
   const title = truncate(content, TITLE_MAX_CHARS) || "remembered note";
   try {
     await callRembric(
       deps,
-      state,
+      invocation.agent,
+      outcome,
       "memory_save",
       { type: "reference", title, content, tags: ["remember-command"] },
       invocation.signal,
@@ -275,15 +291,16 @@ async function handleRemember(deps, invocation) {
 }
 
 async function handleSummary(deps, invocation) {
-  const state = deps.getStateForAgent(invocation.agent);
-  if (!state || !state.core || !state.sid) {
+  const outcome = deps.forAgent(invocation.agent);
+  if (outcome && outcome.kind !== "connected") return noticeReply(outcome);
+  if (!outcome || !outcome.core || !outcome.sessionId) {
     return err("no Rembric session for this chat");
   }
-  if (!state.core.isKnown(state.sid)) {
+  if (!outcome.core.isKnown(outcome.sessionId)) {
     return err("session not registered with Rembric yet (send a message first)");
   }
   try {
-    await state.core.flushSessionSummary(state.sid);
+    await outcome.core.flushSessionSummary(outcome.sessionId);
     return { kind: "success", text: "summary flushed" };
   } catch (error) {
     return err(`summary flush failed: ${errorText(error)}`);
@@ -308,26 +325,53 @@ async function handleLogin(deps, invocation) {
   const info = deps.serverInfo();
   const check = await deps.checkConnection({ serverUrl: info.url, token });
   if (!check.ok) {
+    // Ruling on failed checks: the token is saved, the failure is reported,
+    // and nothing of the existing connection is touched.
     return err(`token saved, but the connection check failed: ${check.message}`);
   }
-  // Spec #26 T5: the check answers "is the token valid". A null tool count
-  // means the server refused the default project for this token but accepted
-  // the token itself — report the verdict, never a bogus tool count.
-  const verdict =
-    check.toolCount == null
-      ? "token is valid; no access to the default project"
-      : `${check.toolCount} tools available`;
-  return {
-    kind: "success",
-    text: `rembric: token saved — the server accepted it (${verdict}). Never shown again; manage it with /rembric-status.`,
-  };
+  // Repair path (ticket #37): the check just proved this token works, so a
+  // session whose recorded outcome is anything but Connected gets its link
+  // rebuilt through the link's own relink (its composition already disposes
+  // the old fiber before attaching the new one). off includes unbound — a
+  // binding the server can grant once the new token replaces the old input.
+  const sid = String(invocation?.agent?.session?.id ?? invocation?.agent?.id ?? "");
+  if (!sid) {
+    // No addressable session (headless invocation): nothing to repair, and
+    // the check verdict alone is what the user gets to see.
+    // Spec #26 T5: the check answers "is the token valid". A null tool count
+    // means the server refused the default project for this token but accepted
+    // the token itself — report the verdict, never a bogus tool count.
+    const verdict =
+      check.toolCount == null
+        ? "token is valid; no access to the default project"
+        : `${check.toolCount} tools available`;
+    return {
+      kind: "success",
+      text: `rembric: token saved — the server accepted it (${verdict}). Never shown again; manage it with /rembric-status.`,
+    };
+  }
+  const prior = deps.forAgent(invocation.agent);
+  let outcome = prior;
+  if (!prior || prior.kind !== "connected") {
+    outcome = await deps.relink(invocation.agent);
+  }
+  // The reply names the session's outcome, whatever it is: a Connected line,
+  // or the Off/Refused notice the prompt section also carries. A failed
+  // relink returns the transient refusal whose notice says nothing was
+  // connected — the previously recorded outcome stays in the link either way.
+  const line =
+    outcome.kind === "connected"
+      ? `connected to ${outcome.slug}, ${outcome.tools.length} tools`
+      : outcome.notice;
+  return { kind: "success", text: `rembric: token saved — ${line}` };
 }
 
-// /rembric-status — honest readout: token source, effective server URL and
-// where it came from, resolved project slug and its resolution method, plugin
-// mode and — for an off session — its off reason, and tool count. A missing
-// token is reported as an absence, never as a connection error, and no
-// connection attempt is made. An off session is never reported as `on`.
+// /rembric-status — honest readout from the Agent link's outcome: token source,
+// effective server URL and where it came from; connected → project slug with its
+// resolution method, mode, tool count; off/refused → mode + reason plus the
+// outcome's notice (its remedy text), never a tool count. A missing token is
+// reported as an absence, never as a connection error, and no connection attempt
+// is made. An off session is never reported as `on`.
 const SLUG_SOURCE_LABELS = {
   rembric: ".rembric file",
   "rembric-root": ".rembric file",
@@ -345,28 +389,29 @@ const SERVER_ORIGIN_LABELS = {
 async function handleStatus(deps, invocation) {
   const token = await deps.resolveToken();
   const info = deps.serverInfo();
-  const state = deps.getStateForAgent(invocation?.agent);
+  const outcome = deps.forAgent(invocation?.agent);
   const lines = ["rembric: status"];
   lines.push(
     token.value ? `Token: ${token.source}` : "Token: none — set it with /rembric-login <token>",
   );
   const originLabel = SERVER_ORIGIN_LABELS[info.origin] ?? info.origin;
   lines.push(`Server: ${info.url} (${originLabel})`);
-  if (state && state.slug) {
-    const label = SLUG_SOURCE_LABELS[state.slugSource] ?? "unknown source";
-    lines.push(`Project: ${state.slug} (${label})`);
-  } else if (state && state.mode === "no_project") {
-    lines.push(`Project: no project (${state.reason ?? "no_choice"})`);
-  } else if (!state) {
+  if (!outcome) {
     lines.push("Project: not resolved for this session");
-  }
-  if (state) {
-    lines.push(state.mode === "project" ? "Mode: on (project)" : `Mode: off (${state.mode})`);
-    if (state.mode !== "project" && state.reason) lines.push(`Reason: ${state.reason}`);
-  } else {
     lines.push(token.value ? "Mode: off" : "Mode: off (no token)");
+  } else if (outcome.kind === "connected") {
+    const label = SLUG_SOURCE_LABELS[outcome.slugSource] ?? "unknown source";
+    lines.push(`Project: ${outcome.slug} (${label})`);
+    lines.push("Mode: on (project)");
+    lines.push(`Tools: ${outcome.tools.length}`);
+  } else {
+    const mode = outcome.kind === "off" ? outcome.mode : "refused";
+    lines.push(`Mode: off (${mode})`);
+    lines.push(`Reason: ${outcome.reason}`);
+    // No tool count for an unconnected session; the notice rides along so the
+    // reply shows the same remedy text the system prompt carries.
+    lines.push(outcome.notice);
   }
-  lines.push(`Tools: ${state && state.toolCount != null ? state.toolCount : 0}`);
   return { kind: "success", text: lines.join("\n") };
 }
 
@@ -476,16 +521,17 @@ export function wireFileRecall(ctx, deps) {
       const toolName = event.data?.name;
       if (!isFileTouchingTool(toolName)) return;
 
-      const state = deps.getStateBySession(String(session?.id ?? ""));
-      if (!state || !state.core || !state.cwd) return;
-      const agent = state.agent;
+      const sid = String(session?.id ?? "");
+      const outcome = deps.forSession(sid);
+      if (!outcome || outcome.kind !== "connected") return;
+      const agent = deps.agentForSession(sid);
       if (!agent || typeof agent.inject !== "function") return;
 
       const candidates = recallCandidates(toolName, event.data?.arguments);
       if (candidates.length === 0) return;
 
-      void state.core
-        .fileRecall(state.sid, state.cwd, candidates)
+      void outcome.core
+        .fileRecall(outcome.sessionId, outcome.cwd, candidates)
         .then((lines) => {
           if (!Array.isArray(lines) || lines.length === 0) return;
           for (const line of lines) {
@@ -513,8 +559,8 @@ export function wireFileRecall(ctx, deps) {
 //   lastAssistantMessage?: readonly ContentBlock[] } (verified via
 // cordis_inspect_query host/Event listEvents subagent/end).
 //
-// The parent core is resolved from the host's sessionIndex by
-// String(info.parentSessionId). parentSessionId is the DIRECT creator: when the
+// The parent's connection outcome comes from the Agent link's session index
+// (deps.forSession). parentSessionId is the DIRECT creator: when the
 // creator is itself a subagent child there is no host-owned core for it (the
 // host skips subagent children in setupAgent), so the lookup misses and the
 // report is skipped silently — that is the correct outcome, not an error.
@@ -537,10 +583,10 @@ export function wireSubagentLearnings(ctx, deps) {
       const parentSessionId = info?.parentSessionId ? String(info.parentSessionId) : "";
       if (!parentSessionId) return;
 
-      const state = deps.getStateBySession(parentSessionId);
-      if (!state || !state.core) return;
+      const outcome = deps.forSession(parentSessionId);
+      if (!outcome || outcome.kind !== "connected") return;
 
-      void state.core.postSubagentReport(parentSessionId, report, undefined).catch(() => {
+      void outcome.core.postSubagentReport(parentSessionId, report, undefined).catch(() => {
         // learnings capture is never fatal
       });
     } catch {

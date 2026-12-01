@@ -19,6 +19,7 @@
   },
   "files": [
     "host.js",
+    "agent-link.js",
     "client.js",
     "session-core.js",
     "commands.js",

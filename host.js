@@ -12,6 +12,7 @@
 // the store wins when both exist. The server URL comes from plugin config, then
 // REMBRIC_SERVER_URL, then the local default.
 
+import { createAgentLink } from "./agent-link.js";
 import { createMcpClient } from "./mcp-client.js";
 import { resolveProject, buildEndpoint } from "./project.js";
 import { createSessionCore, underscoreToolNames } from "./session-core.js";
@@ -33,7 +34,6 @@ export const inject = [
   "commands",
 ];
 
-const CLIENT_NAME = "rembric-dsh";
 const CREDENTIAL_REF = "REMBRIC_API_TOKEN";
 
 // Ambient credential layers named by the credentials provider: the process
@@ -277,30 +277,6 @@ function ensureDiscovery(serverUrl, token, slug) {
   return pending;
 }
 
-// Resolve a tool name for a direct client.callTool(). Commands are written with
-// the underscored names DSH registers the tools under (how the model sees them),
-// but the MCP server only knows the name it advertised at discovery — dotted for
-// Rembric (`memory.search`). Try the given name, then its dotted form, then its
-// underscored form, so the call works whichever convention the server uses.
-// The candidate set is the CALLING session's own discovered tools (spec #26 T4):
-// one project's tool set must never rename another project's calls.
-function resolveToolName(preferred, state) {
-  const name = String(preferred ?? "");
-  const tools = state?.tools ?? [];
-  if (tools.length === 0) return name;
-  const names = new Set(tools.map((tool) => tool?.name).filter(Boolean));
-  if (names.has(name)) return name;
-  const dotted = name.replace(/_/g, ".");
-  if (names.has(dotted)) return dotted;
-  const underscored = name.replace(/\./g, "_");
-  if (names.has(underscored)) return underscored;
-  return name;
-}
-
-// ---- per-agent state --------------------------------------------------------
-
-const agentStates = new Map(); // agent -> { fiber, client, slug, mode, core, sid }
-const sessionIndex = new Map(); // session id -> agent state (for session/event routing)
 const warned = new Set(); // de-duplicate one-line warnings
 
 function warnOnce(ctx, message) {
@@ -311,25 +287,6 @@ function warnOnce(ctx, message) {
   } catch {
     // logger unavailable; nothing else to do.
   }
-}
-
-// Off-session system-prompt notice (spec #26): project resolution already
-// produced a human-readable reason naming both enable paths; the notice appends
-// the standing rule that ends every off notice — the model must surface the
-// state to the user but never pick the project itself. The fallback keeps both
-// enable paths in the text even if the resolver ever omits its message.
-const OFF_NOTICE_GUARD =
-  "Tell the user about this in your first reply. Do not create or edit a `.rembric` file yourself: " +
-  "where a workspace's memories live is the user's decision. Only do it when the user explicitly asks, " +
-  "and ask them for the project slug first.";
-
-function offNoticeText(resolved) {
-  const reason =
-    resolved.message ??
-    "Rembric memory is off for this session: no project was chosen — add a `.rembric` file " +
-      "containing PROJECT_SLUG=<slug> in this session's starting directory, or set " +
-      "REMBRIC_PROJECT_SLUG=<slug> in the environment.";
-  return `${reason}\n\n${OFF_NOTICE_GUARD}`;
 }
 
 function buildToolDef(tool, client, stateRef) {
@@ -357,240 +314,89 @@ function buildToolDef(tool, client, stateRef) {
   };
 }
 
-async function setupAgent(ctx, config, agent) {
-  if (agentStates.has(agent)) return;
+// apply() wires one plugin activation. Per ADR-0004 the Agent link owns every
+// connection (resolution, discovery, client, core, the session index); the
+// Host owns only DSH resources — the inject fiber, tool definitions, notice
+// sections, event wiring — and supplies the link its attach/detach pair.
+export function apply(ctx, config) {
+  // The Host's agent-to-fiber map: what attach put on each agent, so detach
+  // can take it down. The link's own index owns the connection; this map owns
+  // nothing but the fiber.
+  const attached = new Map(); // session id -> { agent, fiber }
 
-  // Subagent children never own a Rembric session of their own.
-  if (agent.session && agent.session.header && agent.session.header.origin === "subagent") return;
-
-  const { url: serverUrl } = resolveServerUrl(config);
-  const { value: token } = await resolveToken(ctx);
-
-  let cwd;
-  try {
-    cwd = ctx.workingDirectory.get(agent.session) ?? process.cwd();
-  } catch {
-    cwd = process.cwd();
-  }
-
-  // Resolve the project BEFORE touching the server (spec #26): an off session
-  // must make no request at all, so discovery and the token gate both move
-  // behind this check. Outside git resolution needs no token — the mode is
-  // known from the directory alone; inside git the resolver uses the token
-  // when present and reports `refused`/no_credentials when not.
-  let resolved;
-  try {
-    resolved = await resolveProject({
-      startDir: cwd,
-      env: process.env,
-      serverUrl,
-      apiToken: token,
-    });
-  } catch (error) {
-    warnOnce(
-      ctx,
-      `project resolution failed for ${cwd}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-
-  const sid = agent.session.id;
-
-  // Off / non-project sessions (no_project / unbound / refused): memory is off
-  // for the whole session lifetime. Register a state so slash commands can
-  // report the mode and its reason, but with no client/core and zero tools;
-  // then stop — no discovery, no connection, no request.
-  if (resolved.mode !== "project") {
-    const state = {
-      fiber: null,
-      client: null,
-      slug: null,
-      slugSource: null,
-      mode: resolved.mode,
-      reason: resolved.reason ?? null,
-      message: resolved.message ?? null,
-      toolCount: 0,
-      core: null,
-      sid,
-      cwd,
-      agent,
+  // Tool definitions keep using a client-shaped object; every call routes
+  // through the outcome's own call.
+  function shimClient(outcome) {
+    return {
+      callTool: async (name, args, signal) => ({
+        text: await outcome.call(name, args, signal),
+        isError: false,
+      }),
     };
-    // The diagnostic line still goes to the plugin log.
-    warnOnce(ctx, resolved.message ?? `off — no project (${resolved.mode})`);
-    // Only a no_project session gets the system-prompt off notice: unbound and
-    // refused are repository-binding states with their own remedy wording, not
-    // the "choose a project" prompt.
-    if (resolved.mode === "no_project") {
-      try {
-        state.fiber = agent.ctx.inject(["systemPrompt"], (scope) => {
+  }
+
+  // Attach: put the outcome onto the agent as DSH resources — exactly one
+  // fiber per agent. Connected registers the tool set plus the crib-sheet;
+  // off/refused register their remedy notice as a prompt section. A failed
+  // inject leaves the link's record in place with a warning, never a silent
+  // half-state.
+  function attach(agent, outcome) {
+    const sid = sessionIdOf(agent);
+    const connected = outcome.kind === "connected";
+    const names = connected ? ["systemPrompt", "tools"] : ["systemPrompt"];
+    try {
+      const fiber = agent.ctx.inject(names, (scope) => {
+        if (connected) {
+          const client = shimClient(outcome);
+          for (const tool of outcome.tools) {
+            try {
+              scope.tools.register(buildToolDef(tool, client, outcome));
+            } catch (error) {
+              // A name collision or schema rejection must not break the whole set.
+              try {
+                ctx.logger.warn(
+                  `rembric: skipped tool ${tool.name}: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (outcome.instructions) {
+            scope.systemPrompt.section({
+              name: "context:rembric",
+              order: 1000,
+              text: underscoreToolNames(outcome.instructions),
+              interpolate: false,
+            });
+          }
+        } else {
           scope.systemPrompt.section({
             name: "context:rembric",
             order: 1000,
-            text: offNoticeText(resolved),
+            text: outcome.notice,
             interpolate: false,
           });
-        });
-      } catch (error) {
-        warnOnce(
-          ctx,
-          `off notice unavailable: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-    agentStates.set(agent, state);
-    sessionIndex.set(sid, state);
-    return;
-  }
-
-  if (!token) {
-    warnOnce(
-      ctx,
-      "off — no token. Set one with /rembric-login <token> or export REMBRIC_API_TOKEN.",
-    );
-    return;
-  }
-
-  const slug = resolved.slug ?? null;
-
-  // Discover on the session's own project endpoint (spec #26 T4) — never the bare
-  // /mcp. A cached result means this project was already discovered; a failed
-  // discovery is retried by the next session (no cooldown).
-  let disc;
-  try {
-    disc = await ensureDiscovery(serverUrl, token, slug);
-  } catch (error) {
-    warnOnce(
-      ctx,
-      `off — discovery failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-
-  // Per-agent client for the actual tool calls: this session's own connection,
-  // carrying its fingerprint header. mcp-client is session-stateful — it only
-  // echoes mcp-session-id after its own initialize — so every session handshakes
-  // on its own client. What sharing covers is the discovery RESULT (one tools/list
-  // per endpoint), not this handshake.
-  const client = createMcpClient(buildEndpoint(serverUrl, slug), token, resolved.header ?? null);
-  try {
-    await client.initialize(AbortSignal.timeout(DISCOVERY_TIMEOUT_MS));
-  } catch (error) {
-    warnOnce(
-      ctx,
-      `off — connect to project '${slug ?? "default"}' failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-
-  // The state object is created before registration so the tool definitions can
-  // hold a late-bound reference to it: `core` is filled in after registration and
-  // read at execute time by the auto-sessionId seam (withHostSessionId).
-  // `cwd` and `agent` are needed by the command wiring: file recall resolves
-  // candidate paths against the session's working directory and injects hints
-  // through the agent. Neither is ever serialized (only the client-name string
-  // goes into the session-core body), so holding them here is safe.
-  const state = {
-    fiber: null,
-    client,
-    slug,
-    slugSource: resolved.source ?? null,
-    mode: resolved.mode,
-    // This session's discovered tool set — resolveToolName reads it per call so
-    // one project's names never resolve against another project's tools.
-    tools: disc.tools,
-    toolCount: disc.tools.length,
-    core: null,
-    sid,
-    cwd,
-    agent,
-  };
-
-  // Register the tool set and the crib-sheet on this agent's own scope.
-  let fiber;
-  try {
-    fiber = agent.ctx.inject(["systemPrompt", "tools"], (scope) => {
-      for (const tool of disc.tools) {
-        try {
-          scope.tools.register(buildToolDef(tool, client, state));
-        } catch (error) {
-          // A name collision or schema rejection must not break the whole set.
-          try {
-            ctx.logger.warn(
-              `rembric: skipped tool ${tool.name}: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          } catch {
-            // ignore
-          }
         }
-      }
-      if (disc.instructions) {
-        scope.systemPrompt.section({
-          name: "context:rembric",
-          order: 1000,
-          text: underscoreToolNames(disc.instructions),
-          interpolate: false,
-        });
-      }
-    });
-  } catch (error) {
-    warnOnce(
-      ctx,
-      `off — could not register tools for '${slug ?? "default"}': ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-
-  state.fiber = fiber;
-
-  // The per-agent session core: capture, auto sessionId and nudges.
-  // The core does no fetch itself; it uses our injected post transport.
-  // `agent` is passed as the client-name string (as in the upstream Pi port):
-  // the core puts it verbatim into the POST /sessions body, so a raw DSH Agent
-  // object (circular) would not serialize. It only needs to be truthy.
-  try {
-    state.core = createSessionCore({
-      agent: CLIENT_NAME,
-      baseUrl: serverUrl,
-      apiToken: token,
-      slug,
-      cwd,
-      post: makePostTransport(serverUrl, token),
-    });
-  } catch (error) {
-    warnOnce(
-      ctx,
-      `session core unavailable: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  agentStates.set(agent, state);
-  sessionIndex.set(sid, state);
-}
-
-function teardownAgent(ctx, agent) {
-  const state = agentStates.get(agent);
-  if (!state) return;
-  agentStates.delete(agent);
-  if (state.sid) sessionIndex.delete(state.sid);
-  // Normal disposal: flush pending summaries fire-and-forget but do NOT end the
-  // session — the server retires idle sessions as abandoned. forgetSession
-  // clears the local idle timer and all per-session bookkeeping.
-  if (state.core) {
-    try {
-      state.core.flushAllFireAndForget();
-    } catch {
-      // never break teardown
-    }
-    if (state.sid) {
-      try {
-        state.core.forgetSession(state.sid);
-      } catch {
-        // never break teardown
-      }
+      });
+      attached.set(sid, { agent, fiber });
+    } catch (error) {
+      const where = outcome.slug ?? outcome.mode ?? outcome.reason ?? "agent";
+      warnOnce(
+        ctx,
+        `off — could not register for '${where}': ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
-  if (state.fiber) {
-    Promise.resolve(state.fiber.dispose()).catch((error) => {
+
+  // Detach: take the fiber down and forget it. unlink calls this as its single
+  // removal step, so shutdown and a later relink dispose exactly the same way.
+  function detach(agent) {
+    const sid = sessionIdOf(agent);
+    const entry = attached.get(sid);
+    if (!entry) return;
+    attached.delete(sid);
+    Promise.resolve(entry.fiber.dispose()).catch((error) => {
       try {
         ctx.logger.warn(
           `rembric: cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -600,18 +406,64 @@ function teardownAgent(ctx, agent) {
       }
     });
   }
-}
 
-export function apply(ctx, config) {
+  const link = createAgentLink({
+    serverInfo: () => resolveServerUrl(config),
+    resolveProject: (opts) => resolveProject(opts),
+    resolveToken: () => resolveToken(ctx),
+    // Discovery stays shared per endpoint (spec #26 T4): the result, not the
+    // connection, is shared — link owns its own client on top of it.
+    discover: ({ serverUrl, slug, token }) => ensureDiscovery(serverUrl, token, slug),
+    clientFactory: (endpoint, token, fingerprint) => createMcpClient(endpoint, token, fingerprint),
+    coreFactory: (cfg) =>
+      createSessionCore({
+        ...cfg,
+        post: makePostTransport(cfg.baseUrl, cfg.apiToken),
+      }),
+    attach,
+    detach,
+    resolveCwd: (agent) => {
+      try {
+        return ctx.workingDirectory.get(agent.session) ?? process.cwd();
+      } catch {
+        return process.cwd();
+      }
+    },
+  });
+
+  // Every non-connected answer gets one diagnostic line (the old host logged
+  // exactly this set): reason words plus the notice the user must see.
+  function logOutcome(outcome) {
+    if (outcome.kind === "connected") return;
+    warnOnce(ctx, `off — ${String(outcome.reason ?? "").replace(/_/g, " ")}: ${outcome.notice}`);
+  }
+
+  // Subagent children never own a Rembric session of their own — skip before
+  // linking so nothing is recorded for them.
+  async function setupAgent(agent) {
+    if (agent.session && agent.session.header && agent.session.header.origin === "subagent") {
+      return;
+    }
+    const outcome = await link.link(agent);
+    logOutcome(outcome);
+    return outcome;
+  }
+
   // The command surface: slash commands, file-linked recall, subagent
   // learnings. Registered once on the plugin context (commands are global);
-  // the wiring reaches per-agent state through these getters rather than
-  // importing host internals, which keeps commands.js free of the module cycle.
+  // the wiring hands commands the Agent link itself — forAgent/forSession for
+  // outcomes, call for tool invocation, name resolution inside the link —
+  // plus the one host-owned lookup an inject needs: the agent handle from the
+  // attached fiber map (spec #33, ADR-0004).
   const wiring = {
-    getStateForAgent: (agent) => agentStates.get(agent) ?? sessionIndex.get(sessionIdOf(agent)),
-    getStateBySession: (sessionId) => sessionIndex.get(sessionId),
+    forAgent: (agent) => link.forAgent(agent),
+    forSession: (sessionId) => link.forSession(String(sessionId ?? "")),
+    call: (agent, name, args, signal) => link.call(agent, name, args, signal),
+    // Ticket #37: /rembric-login is the only caller of relink — the link
+    // itself owns the detach-old/remove/link/attach-back composition.
+    relink: (agent) => link.relink(agent),
+    agentForSession: (sessionId) => attached.get(String(sessionId ?? ""))?.agent,
     makeNudgeMessage,
-    resolveToolName,
     warnOnce: (message) => warnOnce(ctx, message),
     resolveToken: () => resolveToken(ctx),
     saveToken: (token) => ctx.credentials.set(CREDENTIAL_REF, token),
@@ -624,7 +476,11 @@ export function apply(ctx, config) {
   wireSubagentLearnings(ctx, wiring);
   // saveToken is the same closure /rembric-login writes through, so the
   // card's verify persists the token via the identical credential path.
-  registerVerifyRoute(ctx, { checkConnection, resolveToken, saveToken: wiring.saveToken });
+  registerVerifyRoute(ctx, {
+    checkConnection,
+    resolveToken: wiring.resolveToken,
+    saveToken: wiring.saveToken,
+  });
   // The card's server address is read from and saved through the config
   // route; its POST answers before the config editor restarts the plugin.
   registerConfigRoute(ctx, {
@@ -643,17 +499,20 @@ export function apply(ctx, config) {
     "rembric: slash commands",
   );
 
-  // Adopt agents that already exist when the plugin loads.
+  // Adopt agents that already exist when the plugin loads. link dedupes by
+  // session id, so a later agent/created for an adopted agent changes nothing.
   for (const agent of ctx.agents.list()) {
-    setupAgent(ctx, config, agent).catch(() => {});
+    setupAgent(agent).catch(() => {});
   }
 
   ctx.on("agent/created", async ({ agent }) => {
-    await setupAgent(ctx, config, agent);
+    await setupAgent(agent);
   });
 
+  // Removal goes through unlink — the single removal path shared by shutdown
+  // teardown and any later relink: flush, detach, drop the record.
   ctx.on("agent/disposed", ({ agent }) => {
-    teardownAgent(ctx, agent);
+    link.unlink(agent);
   });
 
   // Branch B: capture real human prompts and deliver nudges before the next step.
@@ -661,14 +520,14 @@ export function apply(ctx, config) {
   // (nudges we inject ourselves, goal continuations, runtime-context) carry
   // other kinds and must never re-enter this path (feedback-loop guard).
   ctx.on("agent/inbox/inserted", ({ agent, message }) => {
-    const state = agentStates.get(agent);
-    if (!state || !state.core) return;
+    const outcome = link.forAgent(agent);
+    if (!outcome || outcome.kind !== "connected") return;
     if (!message || message.role !== "user") return;
     if (!message.source || message.source.kind !== "user") return;
     const text = extractText(message.content);
     if (!text) return;
-    const core = state.core;
-    const sid = state.sid;
+    const core = outcome.core;
+    const sid = outcome.sessionId;
     void (async () => {
       try {
         core.appendUserMessage(sid, text);
@@ -694,14 +553,14 @@ export function apply(ctx, config) {
   // 'assistant/message' data: { turn, step, message: AssistantMessage, ... }
   // 'tool/call' data: { turn, step, callId, name, arguments }
   ctx.on("session/event", (session, event) => {
-    const state = sessionIndex.get(session.id);
-    if (!state || !state.core) return;
+    const outcome = link.forSession(String(session.id ?? ""));
+    if (!outcome || outcome.kind !== "connected") return;
     try {
       if (event.type === "assistant/message") {
         const text = extractText(event.data?.message?.content);
-        if (text) state.core.appendAssistantMessage(state.sid, text);
+        if (text) outcome.core.appendAssistantMessage(outcome.sessionId, text);
       } else if (event.type === "tool/call") {
-        state.core.markToolUsed(state.sid);
+        outcome.core.markToolUsed(outcome.sessionId);
       }
     } catch {
       // capture failure must not break the session feed
@@ -713,15 +572,15 @@ export function apply(ctx, config) {
   // (takePendingLines is not exported, so there is nothing to inject here).
   // scheduleIdleFlush is independent of reportTurn's outcome.
   ctx.on("agent/turn-stopping", ({ agent }) => {
-    const state = agentStates.get(agent);
-    if (!state || !state.core) return;
+    const outcome = link.forAgent(agent);
+    if (!outcome || outcome.kind !== "connected") return;
     try {
-      state.core.reportTurn(state.sid).catch(() => {});
+      outcome.core.reportTurn(outcome.sessionId).catch(() => {});
     } catch {
       // ignore
     }
     try {
-      state.core.scheduleIdleFlush(state.sid);
+      outcome.core.scheduleIdleFlush(outcome.sessionId);
     } catch {
       // ignore
     }
@@ -729,18 +588,14 @@ export function apply(ctx, config) {
 
   ctx.effect(
     () => () => {
-      for (const state of agentStates.values()) {
-        if (state.fiber) Promise.resolve(state.fiber.dispose()).catch(() => {});
-        if (state.core) {
-          try {
-            state.core.flushAllFireAndForget();
-          } catch {
-            // ignore
-          }
+      for (const entry of attached.values()) {
+        try {
+          link.unlink(entry.agent);
+        } catch {
+          // ignore
         }
       }
-      agentStates.clear();
-      sessionIndex.clear();
+      attached.clear();
     },
     "rembric: agent state",
   );
